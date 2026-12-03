@@ -67,6 +67,7 @@ export interface LectorDocumentProps {
 	documentKey: string;
 	targetPage: number | null;
 	highlightText: string | null;
+	highlightInferred?: boolean;
 	highlightRequestId: number;
 	defaultDarkMode: boolean;
 	onClearHighlight: () => void;
@@ -571,12 +572,14 @@ function AnnotationEditorCard({
 function CitationHighlightController({
 	targetPage,
 	highlightText,
+	highlightInferred,
 	highlightRequestId,
 	onStatusChange,
 	onPulse,
 }: {
 	targetPage: number | null;
 	highlightText: string | null;
+	highlightInferred?: boolean;
 	highlightRequestId: number;
 	onStatusChange: (status: HighlightStatus) => void;
 	onPulse: () => void;
@@ -645,7 +648,7 @@ function CitationHighlightController({
 				const match = findTextMatchOnPage(rawText, query, { lineBreakOffsets });
 				if (!match) {
 					setHighlight([]);
-					onStatusChange({ kind: "page-only", page: clampedPage });
+					onStatusChange(highlightInferred ? { kind: "idle" } : { kind: "page-only", page: clampedPage });
 					jumpToPage(clampedPage, { align: "start", behavior: "smooth" });
 					return;
 				}
@@ -665,13 +668,13 @@ function CitationHighlightController({
 					onPulse();
 				} else {
 					setHighlight([]);
-					onStatusChange({ kind: "page-only", page: clampedPage });
+					onStatusChange(highlightInferred ? { kind: "idle" } : { kind: "page-only", page: clampedPage });
 					jumpToPage(clampedPage, { align: "start", behavior: "smooth" });
 				}
 			} catch {
 				if (abort.signal.aborted) return;
 				setHighlight([]);
-				onStatusChange({ kind: "page-only", page: clampedPage });
+				onStatusChange(highlightInferred ? { kind: "idle" } : { kind: "page-only", page: clampedPage });
 				jumpToPage(clampedPage, { align: "start", behavior: "smooth" });
 			}
 		})();
@@ -682,6 +685,7 @@ function CitationHighlightController({
 		totalPages,
 		targetPage,
 		highlightText,
+		highlightInferred,
 		highlightRequestId,
 		loadPdfPageProxy,
 		setHighlight,
@@ -702,6 +706,7 @@ function DocumentRibbon({
 	sidebarOpen,
 	onToggleSidebar,
 	highlightText,
+	highlightInferred,
 	highlightStatus,
 	onClearHighlight,
 	onPulse,
@@ -715,6 +720,7 @@ function DocumentRibbon({
 	sidebarOpen: boolean;
 	onToggleSidebar: () => void;
 	highlightText: string | null;
+	highlightInferred?: boolean;
 	highlightStatus: HighlightStatus;
 	onClearHighlight: () => void;
 	onPulse: () => void;
@@ -1010,7 +1016,7 @@ function DocumentRibbon({
 				</div>
 			)}
 
-			{highlightText && (
+			{highlightText && (!highlightInferred || highlightStatus.kind === "matched") && (
 				<div className="lhpv-highlight-banner" data-testid="pdf-highlight-banner">
 					<span className="lhpv-highlight-pill">
 						{highlightStatus.kind === "matched"
@@ -1060,6 +1066,7 @@ export function LectorDocument({
 	documentKey,
 	targetPage,
 	highlightText,
+	highlightInferred,
 	highlightRequestId,
 	defaultDarkMode,
 	onClearHighlight,
@@ -1096,6 +1103,7 @@ export function LectorDocument({
 				<CitationHighlightController
 					targetPage={targetPage}
 					highlightText={highlightText}
+					highlightInferred={highlightInferred}
 					highlightRequestId={highlightRequestId}
 					onStatusChange={setHighlightStatus}
 					onPulse={handlePulse}
@@ -1109,6 +1117,7 @@ export function LectorDocument({
 					sidebarOpen={sidebarOpen}
 					onToggleSidebar={() => setSidebarOpen((v) => !v)}
 					highlightText={highlightText}
+					highlightInferred={highlightInferred}
 					highlightStatus={highlightStatus}
 					onClearHighlight={onClearHighlight}
 					onPulse={handlePulse}

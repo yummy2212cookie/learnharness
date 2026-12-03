@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import {
 	buildPdfCitationHref,
 	collectSessionPdfs,
+	extractSessionCitations,
 	findTextMatchOnPage,
 	parsePdfCitationHref,
 	preprocessPdfCitations,
@@ -77,6 +78,63 @@ describe("pdf-viewer citations & matching", () => {
 		});
 		assert.equal(splitSearchSnippet("no match here", "xyz"), null);
 		assert.equal(splitSearchSnippet("some text", "   "), null);
+	});
+
+	it("matches direct quotes containing ellipses and extracts citations from send_to_user, toolCall, and sideChats", () => {
+		const pageText =
+			"The encoder is composed of a stack of N = 6 identical layers. Each layer has two sub-layers. " +
+			"The first is a multi-head self-attention mechanism, and the second is a simple position-wise fully connected feed-forward network.";
+		const ellipsisMatch = findTextMatchOnPage(
+			pageText,
+			"The encoder is composed ... multi-head self-attention mechanism, and the second is a simple position-wise",
+		);
+		assert.ok(ellipsisMatch);
+
+		const citations = extractSessionCitations({
+			messages: [
+				{ role: "user", content: [{ type: "text", text: "Explain `/papers/attention.pdf`." }] },
+				{
+					id: "msg_1",
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							name: "send_to_user",
+							arguments: {
+								message:
+									'As the paper notes: "The encoder is composed of a stack" [attention.pdf, p. 3](#pdf-cite?file=attention.pdf&page=3&quote=The+encoder+is+composed+of+a+stack).',
+							},
+						},
+						{
+							type: "toolCall",
+							name: "short_answer",
+							arguments: {
+								prompt: "Why six layers? See [p. 3](#pdf-cite?page=3&quote=stack+of+N+%3D+6+identical+layers)",
+							},
+						},
+					],
+				},
+			],
+			sideChats: [
+				{
+					id: "side_1",
+					messages: [
+						{
+							id: "sm_1",
+							role: "assistant",
+							text: "See [attention.pdf, p. 4](#pdf-cite?file=attention.pdf&page=4&quote=multi-head+self-attention+mechanism).",
+						},
+					],
+				},
+			],
+		});
+
+		assert.equal(citations.length, 3);
+		assert.equal(citations[0]!.quote, "The encoder is composed of a stack");
+		assert.equal(citations[1]!.file, "attention.pdf");
+		assert.equal(citations[1]!.quote, "stack of N = 6 identical layers");
+		assert.equal(citations[2]!.page, 4);
+		assert.equal(citations[2]!.quote, "multi-head self-attention mechanism");
 	});
 });
 

@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { PluginBackendContext } from "learnharness-plugin-api";
-import { collectSessionPdfs, parsePdfCitationHref, preprocessPdfCitations } from "./citations.ts";
+import { collectSessionPdfs, extractSessionCitations } from "./citations.ts";
 import { readSafeLocalPdf } from "./pdf-file.ts";
 
 export interface PdfViewerSettings {
@@ -25,7 +25,7 @@ export const PDF_CITATION_INSTRUCTIONS = [
 	"   - Format: `[filename.pdf, p. 13](#pdf-cite?file=filename.pdf&page=13&quote=short+verbatim+phrase)` (or localized visible label like `[S. 13](#pdf-cite?file=Skript.pdf&page=13&quote=...)`).",
 	"   - Good: `The encoder consists of six identical layers [attention-is-all-you-need.pdf, p. 3](#pdf-cite?file=attention-is-all-you-need.pdf&page=3&quote=The+encoder+is+composed+of+a+stack+of+N+%3D+6+identical+layers).`",
 	"   - Bad: `As described on page 3...` or `(p. 3)` or `(S. 13)` as plain unlinked text. Never write bare page numbers when referring to an attached PDF—always link them with `#pdf-cite?...`.",
-	"3. ALWAYS URL-encode spaces (`+` or `%20`) and special characters (`:`, `(`, `)`) inside `#pdf-cite?...` so Markdown parses the link cleanly. Copy `quote` verbatim as a contiguous 4–12 word substring from that page so clicking the pill highlights the exact passage. If citing a diagram, equation, or whole section without an exact verbatim snippet, omit `&quote=...` and link `#pdf-cite?file=filename.pdf&page=13`.",
+	"3. ALWAYS URL-encode spaces (`+` or `%20`) and special characters (`:`, `(`, `)`) inside `#pdf-cite?...` so Markdown parses the link cleanly. Copy `quote` verbatim as a contiguous 4–12 word substring from that page so clicking the pill highlights the exact passage—EVEN when you already wrote a direct quote right before the link, STILL include `&quote=...` in the URL. Only omit `&quote=...` when citing a diagram, equation, or whole section without an exact verbatim snippet.",
 ].join("\n");
 
 function parseSettings(raw: unknown): PdfViewerSettings {
@@ -118,30 +118,11 @@ export function activate(ctx: PluginBackendContext): () => void {
 		}
 		const record = ctx.learning.getSession(sessionId);
 		if (!record) return { citations: [] };
-		const citations: Array<{ messageId: string; label: string; file?: string; page: number; quote?: string }> = [];
-		const linkRe = /\[([^\]]+)\]\((#pdf-cite\?[^)\s]+)\)/g;
-		for (const msg of record.messages) {
-			if (!msg || typeof msg !== "object" || msg.role !== "assistant") continue;
-			const messageId = typeof msg.id === "string" ? msg.id : "";
-			const content = Array.isArray(msg.content) ? msg.content : [];
-			for (const block of content) {
-				if (!block || typeof block !== "object" || block.type !== "text" || typeof block.text !== "string") continue;
-				const processed = preprocessPdfCitations(block.text);
-				for (const match of processed.matchAll(linkRe)) {
-					const label = match[1]!.trim();
-					const parsed = parsePdfCitationHref(match[2]!);
-					if (!parsed) continue;
-					citations.push({
-						messageId,
-						label,
-						...(parsed.file ? { file: parsed.file } : {}),
-						page: parsed.page,
-						...(parsed.quote ? { quote: parsed.quote } : {}),
-					});
-				}
-			}
-		}
-		return { citations };
+		return {
+			citations: extractSessionCitations(
+				record as unknown as { messages?: readonly unknown[]; sideChats?: readonly unknown[] },
+			),
+		};
 	});
 
 	const offGetAnnotations = ctx.handle("get-annotations", (input) => {

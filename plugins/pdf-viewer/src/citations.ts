@@ -516,10 +516,10 @@ interface NormalizedWithMap {
 
 function normalizeChar(ch: string): string {
 	if (ch in LIGATURES) return LIGATURES[ch]!;
-	if (ch === "\u2018" || ch === "\u2019" || ch === "\u2032") return "'";
-	if (ch === "\u201C" || ch === "\u201D" || ch === "\u2033") return '"';
-	if (ch === "\u2013" || ch === "\u2014" || ch === "\u2212") return "-";
-	if (ch === "\u00AD") return ""; // soft hyphen
+	if (ch === "\u2018" || ch === "\u2019" || ch === "\u2032" || ch === "\u2039" || ch === "\u203A") return "'";
+	if (ch === "\u201C" || ch === "\u201D" || ch === "\u201E" || ch === "\u2033" || ch === "\u00AB" || ch === "\u00BB") return '"';
+	if (ch === "\u2011" || ch === "\u2012" || ch === "\u2013" || ch === "\u2014" || ch === "\u2212") return "-";
+	if (ch === "\u00AD" || ch === "\u200B" || ch === "\uFEFF") return ""; // soft hyphen / zero-width space
 	// Strip combining diacritics after NFD decomposition for tolerant matching
 	const decomposed = ch.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 	return decomposed.toLowerCase();
@@ -837,5 +837,117 @@ export function findTextMatchOnPage(
 		}
 	}
 
+	// 5. Ellipsis-segment fallback (handles direct quotes containing `...`, `…`, or `[...]`)
+	if (/(?:\[\s*(?:\.{2,3}|…)\s*\]|\.{3,}|…)/.test(trimmedQuery)) {
+		const segments = trimmedQuery
+			.split(/(?:\[\s*(?:\.{2,3}|…)\s*\]|\.{3,}|…)/)
+			.map((s) => s.trim())
+			.filter((s) => s.length >= 12 || tokenizeWords(s).length >= 3)
+			.sort((a, b) => b.length - a.length);
+		for (const seg of segments) {
+			const subMatch = findTextMatchOnPage(pageText, seg, options);
+			if (subMatch) return subMatch;
+		}
+	}
+
 	return null;
+}
+
+export interface ExtractedSessionCitation {
+	messageId: string;
+	label: string;
+	file?: string;
+	page: number;
+	quote?: string;
+}
+
+function collectNestedStrings(value: unknown, out: string[], depth = 0): void {
+	if (depth > 6 || value == null) return;
+	if (typeof value === "string") {
+		if (value.trim()) out.push(value);
+		return;
+	}
+	if (Array.isArray(value)) {
+		for (const item of value) collectNestedStrings(item, out, depth + 1);
+		return;
+	}
+	if (typeof value === "object") {
+		for (const v of Object.values(value as Record<string, unknown>)) {
+			collectNestedStrings(v, out, depth + 1);
+		}
+	}
+}
+
+/**
+ * Extract all PDF citations from a LearnHarness session record, including:
+ * - assistant `text` blocks
+ * - assistant `toolCall` arguments (such as `send_to_user` prose, question prompts, and practice problems)
+ * - assistant messages inside `sideChats`
+ */
+export function extractSessionCitations(record: {
+	messages?: readonly unknown[];
+	sideChats?: readonly unknown[];
+}): ExtractedSessionCitation[] {
+	const messages = Array.isArray(record.messages) ? record.messages : [];
+	const sessionPdfs = collectSessionPdfs(messages);
+	const defaultFile = sessionPdfs.length === 1 ? sessionPdfs[0]!.label : undefined;
+	const citations: ExtractedSessionCitation[] = [];
+	const linkRe = /\[([^\]]+)\]\((#pdf-cite\?[^)\s]+)\)/g;
+
+	const scanMarkdown = (messageId: string, text: string) => {
+		if (!text.includes(PDF_CITE_HREF_PREFIX) && !/(?:pp?\.|pages?|S\.|Seiten?)\s*\d+/i.test(text)) return;
+		const processed = preprocessPdfCitations(text, { defaultFile });
+		for (const match of processed.matchAll(linkRe)) {
+			const label = match[1]!.trim();
+			const parsed = parsePdfCitationHref(match[2]!);
+			if (!parsed) continue;
+			citations.push({
+				messageId,
+				label,
+				...(parsed.file ? { file: parsed.file } : {}),
+				page: parsed.page,
+				...(parsed.quote ? { quote: parsed.quote } : {}),
+			});
+		}
+	};
+
+	for (const rawMsg of messages) {
+		if (!rawMsg || typeof rawMsg !== "object") continue;
+		const msg = rawMsg as Record<string, unknown>;
+		if (msg.role !== "assistant") continue;
+		const messageId = typeof msg.id === "string" ? msg.id : "";
+		if (typeof msg.content === "string") {
+			scanMarkdown(messageId, msg.content);
+			continue;
+		}
+		const content = Array.isArray(msg.content) ? msg.content : [];
+		for (const rawBlock of content) {
+			if (!rawBlock || typeof rawBlock !== "object") continue;
+			const block = rawBlock as Record<string, unknown>;
+			if (block.type === "text" && typeof block.text === "string") {
+				scanMarkdown(messageId, block.text);
+			} else if (block.type === "toolCall" && block.arguments) {
+				const texts: string[] = [];
+				collectNestedStrings(block.arguments, texts);
+				for (const t of texts) scanMarkdown(messageId, t);
+			}
+		}
+	}
+
+	if (Array.isArray(record.sideChats)) {
+		for (const rawThread of record.sideChats) {
+			if (!rawThread || typeof rawThread !== "object") continue;
+			const thread = rawThread as { messages?: unknown };
+			if (!Array.isArray(thread.messages)) continue;
+			for (const rawSideMsg of thread.messages) {
+				if (!rawSideMsg || typeof rawSideMsg !== "object") continue;
+				const sideMsg = rawSideMsg as { id?: unknown; role?: unknown; text?: unknown };
+				if (sideMsg.role === "assistant" && typeof sideMsg.text === "string") {
+					scanMarkdown(typeof sideMsg.id === "string" ? sideMsg.id : "", sideMsg.text);
+				}
+			}
+		}
+	}
+
+	return citations;
 }

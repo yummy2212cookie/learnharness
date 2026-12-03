@@ -182,12 +182,89 @@ export function installTranscriptObservers(opts: {
 	requestSessionCitations: (sessionId: string) => void;
 	getActiveHighlightKey: () => string;
 	resolveKey: (sessionId: string, file?: string, page?: number, quote?: string) => string;
-	onOpenCitation: (req: { sessionId: string; file?: string; page: number; quote?: string }) => void;
+	onOpenCitation: (req: { sessionId: string; file?: string; page: number; quote?: string; quoteInferred?: boolean }) => void;
 	onOpenFile: (req: { sessionId: string; path: string; page?: number; quote?: string }) => void;
 }): { syncActivePills: () => void; scanNow: () => void; dispose: () => void } {
 	const citeMap = loadCiteMap();
-	const metaByEl = new WeakMap<HTMLElement, { file?: string; page: number; quote?: string }>();
-	const requestedSessions = new Set<string>();
+	const metaByEl = new WeakMap<HTMLElement, { file?: string; page: number; quote?: string; quoteInferred?: boolean }>();
+	const lastRequestedUnquotedCountBySession = new Map<string, number>();
+
+	const normalizePillLabel = (raw: string): string =>
+		raw.replace(/[*_`~]+/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+
+	/** Recover the exact verbatim `#pdf-cite?...` href straight from Streamdown's
+	 *  rendered `MarkdownA` React fiber when linkSafety renders a `<button>`. */
+	const extractStreamdownLinkHref = (el: HTMLElement): string | null => {
+		try {
+			const fiberKey = Object.keys(el).find((k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"));
+			if (!fiberKey) return null;
+			let fiber = (el as unknown as Record<string, unknown>)[fiberKey] as
+				| { memoizedProps?: Record<string, unknown>; return?: unknown; sibling?: unknown }
+				| null
+				| undefined;
+			for (let depth = 0; depth < 5 && fiber; depth++) {
+				const props = fiber.memoizedProps;
+				if (props) {
+					if (typeof props.href === "string" && props.href.trim().startsWith("#pdf-cite")) {
+						return props.href.trim();
+					}
+					if (typeof props.url === "string" && props.url.trim().startsWith("#pdf-cite")) {
+						return props.url.trim();
+					}
+				}
+				const sib = fiber.sibling as { memoizedProps?: Record<string, unknown> } | null | undefined;
+				if (sib?.memoizedProps) {
+					const sibUrl = sib.memoizedProps.url;
+					if (typeof sibUrl === "string" && sibUrl.trim().startsWith("#pdf-cite")) {
+						return sibUrl.trim();
+					}
+				}
+				fiber = fiber.return as typeof fiber;
+			}
+		} catch {
+			// Best-effort fiber inspection; fall back cleanly to backend session citations
+		}
+		return null;
+	};
+
+	/** If the agent wrote a direct quote immediately before a citation pill without
+	 *  embedding `&quote=...` in the href, recover that verbatim quoted passage so
+	 *  clicking the citation still highlights it inside the PDF. */
+	const extractPrecedingQuote = (el: HTMLElement): string | undefined => {
+		try {
+			const block = el.closest("p, li, blockquote, td");
+			if (block) {
+				const range = document.createRange();
+				range.setStart(block, 0);
+				range.setEndBefore(el);
+				const before = range.toString().replace(/\s+/g, " ").trimEnd();
+				// Match a quoted span ending within ~32 chars before the citation pill
+				const quoteRe = /(?:["“]([^"”]{8,260})["”]|„([^“”]{8,260})[“”]|«([^»]{8,260})»)(?:\s*[.,;:!?()[\]]*\s*)$/;
+				const m = quoteRe.exec(before.slice(-340));
+				const extracted = (m?.[1] ?? m?.[2] ?? m?.[3] ?? "").trim();
+				if (extracted && extracted.split(/\s+/).length >= 2) {
+					return extracted;
+				}
+				// If pill is inside a blockquote (e.g. `> Direct quote... [file.pdf, p. 4]`), use the blockquote prose before it
+				if (block.tagName === "BLOCKQUOTE" && before.length >= 12 && before.length <= 300) {
+					const cleaned = before.replace(/^["“„«]+|["”»]+$/g, "").trim();
+					if (cleaned.split(/\s+/).length >= 3) return cleaned;
+				}
+			}
+			// Also check if the immediately preceding sibling element is a <blockquote>
+			const blockHost = el.closest("p, li, div");
+			const prev = blockHost?.previousElementSibling;
+			if (prev && prev.tagName === "BLOCKQUOTE") {
+				const bqText = (prev.textContent ?? "").replace(/\s+/g, " ").trim().replace(/^["“„«]+|["”»]+$/g, "").trim();
+				if (bqText.length >= 12 && bqText.length <= 300 && bqText.split(/\s+/).length >= 3) {
+					return bqText;
+				}
+			}
+		} catch {
+			// ignore DOM range errors
+		}
+		return undefined;
+	};
 
 	const findCiteEntryForText = (text: string): PdfCitationEntry | null => {
 		const cleaned = text.replace(/\s+/g, " ").trim();
@@ -216,7 +293,7 @@ export function installTranscriptObservers(opts: {
 	const applyPillPresentation = (
 		el: HTMLElement,
 		rawText: string,
-		meta: { file?: string; page: number; quote?: string },
+		meta: { file?: string; page: number; quote?: string; quoteInferred?: boolean },
 		sessionId: string | null,
 	) => {
 		metaByEl.set(el, meta);
@@ -240,7 +317,7 @@ export function installTranscriptObservers(opts: {
 		if (meta.file) el.setAttribute("data-pdf-file", meta.file);
 		el.setAttribute("data-pdf-page", String(meta.page));
 		if (meta.quote) el.setAttribute("data-pdf-quote", meta.quote);
-		el.title = meta.quote
+		el.title = meta.quote && !meta.quoteInferred
 			? `${meta.file ? `${filePathLabel(meta.file)}, ` : ""}p. ${meta.page} — “${meta.quote}”`
 			: `${meta.file ? `${filePathLabel(meta.file)}, ` : ""}p. ${meta.page}`;
 
@@ -253,10 +330,16 @@ export function installTranscriptObservers(opts: {
 		const href = anchor.getAttribute("href") ?? "";
 		const parsed = parsePdfCitationHref(href);
 		if (!parsed) return;
+		const inferred = !parsed.quote ? extractPrecedingQuote(anchor) : undefined;
 		applyPillPresentation(
 			anchor,
 			(anchor.textContent ?? "").trim() || `p. ${parsed.page}`,
-			{ file: parsed.file, page: parsed.page, quote: parsed.quote },
+			{
+				file: parsed.file,
+				page: parsed.page,
+				quote: parsed.quote ?? inferred,
+				...(inferred ? { quoteInferred: true } : {}),
+			},
 			sessionId,
 		);
 	};
@@ -264,12 +347,10 @@ export function installTranscriptObservers(opts: {
 	const enhanceStreamdownButtons = (sessionId: string | null) => {
 		const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('button[data-streamdown="link"]'));
 		if (buttons.length === 0) return;
-		if (sessionId && !requestedSessions.has(sessionId)) {
-			requestedSessions.add(sessionId);
-			opts.requestSessionCitations(sessionId);
-		}
 		const sessionCitations = sessionId ? opts.getSessionCitations(sessionId) : [];
 		const used = new Set<number>();
+		let unresolvedCount = 0;
+
 		for (const btn of buttons) {
 			const msgEl = btn.closest<HTMLElement>("[data-source-message-id]");
 			const messageId = msgEl?.dataset.sourceMessageId ?? "";
@@ -277,12 +358,37 @@ export function installTranscriptObservers(opts: {
 			if (!rawLabel) continue;
 			btn.dataset.lhpvRawLabel = rawLabel;
 
-			// Match exact backend citation first (gives us full `quote` + `file` + `page`)
+			// 1. Direct zero-latency recovery from Streamdown's own MarkdownA React fiber
+			const fiberHref = extractStreamdownLinkHref(btn);
+			if (fiberHref) {
+				const parsed = parsePdfCitationHref(fiberHref);
+				if (parsed) {
+					const inferred = !parsed.quote ? extractPrecedingQuote(btn) : undefined;
+					applyPillPresentation(
+						btn,
+						rawLabel,
+						{
+							file: parsed.file,
+							page: parsed.page,
+							quote: parsed.quote ?? inferred,
+							...(inferred ? { quoteInferred: true } : {}),
+						},
+						sessionId,
+					);
+					continue;
+				}
+			}
+
+			// 2. Match backend session citation (covers send_to_user, text blocks, tool calls, sideChats)
+			const normRawLabel = normalizePillLabel(rawLabel);
 			let matchedIdx = -1;
 			for (let i = 0; i < sessionCitations.length; i++) {
 				if (used.has(i)) continue;
 				const c = sessionCitations[i]!;
-				if (c.label === rawLabel && (!messageId || !c.messageId || c.messageId === messageId)) {
+				if (
+					(c.label === rawLabel || normalizePillLabel(c.label) === normRawLabel) &&
+					(!messageId || !c.messageId || c.messageId === messageId)
+				) {
 					matchedIdx = i;
 					break;
 				}
@@ -290,13 +396,43 @@ export function installTranscriptObservers(opts: {
 			if (matchedIdx >= 0) {
 				used.add(matchedIdx);
 				const c = sessionCitations[matchedIdx]!;
-				applyPillPresentation(btn, rawLabel, { file: c.file, page: c.page, quote: c.quote }, sessionId);
+				const inferred = !c.quote ? extractPrecedingQuote(btn) : undefined;
+				applyPillPresentation(
+					btn,
+					rawLabel,
+					{
+						file: c.file,
+						page: c.page,
+						quote: c.quote ?? inferred,
+						...(inferred ? { quoteInferred: true } : {}),
+					},
+					sessionId,
+				);
 				continue;
 			}
-			// Optimistic label fallback while streaming / before backend fetch completes
+
+			// 3. Optimistic label fallback while streaming / before backend fetch completes
 			const fallback = parseLabelFallback(rawLabel);
 			if (fallback) {
-				applyPillPresentation(btn, rawLabel, fallback, sessionId);
+				unresolvedCount++;
+				const inferred = extractPrecedingQuote(btn);
+				applyPillPresentation(
+					btn,
+					rawLabel,
+					{
+						...fallback,
+						...(inferred ? { quote: inferred, quoteInferred: true } : {}),
+					},
+					sessionId,
+				);
+			}
+		}
+
+		if (sessionId && unresolvedCount > 0) {
+			const prev = lastRequestedUnquotedCountBySession.get(sessionId) ?? 0;
+			if (unresolvedCount !== prev) {
+				lastRequestedUnquotedCountBySession.set(sessionId, unresolvedCount);
+				opts.requestSessionCitations(sessionId);
 			}
 		}
 	};
@@ -444,12 +580,37 @@ export function installTranscriptObservers(opts: {
 		// 1. Inline `#pdf-cite?...` pill (Streamdown <button data-streamdown="link"> or <a href="#pdf-cite?...">)
 		const citePill = target.closest<HTMLElement>('[data-testid="pdf-citation-pill"], a[href^="#pdf-cite?"]');
 		if (citePill) {
-			const meta = metaByEl.get(citePill) ?? (citePill instanceof HTMLAnchorElement ? parsePdfCitationHref(citePill.getAttribute("href") ?? "") : null);
+			const parsedAnchor =
+				citePill instanceof HTMLAnchorElement ? parsePdfCitationHref(citePill.getAttribute("href") ?? "") : null;
+			let meta: { file?: string; page: number; quote?: string; quoteInferred?: boolean } | null =
+				metaByEl.get(citePill) ??
+				(parsedAnchor ? { file: parsedAnchor.file, page: parsedAnchor.page, quote: parsedAnchor.quote } : null);
+			// Re-check Streamdown fiber on click in case quote wasn't resolved during initial scan
+			if (meta && (!meta.quote || meta.quoteInferred)) {
+				const fiberHref = extractStreamdownLinkHref(citePill);
+				const parsed = fiberHref ? parsePdfCitationHref(fiberHref) : null;
+				if (parsed?.quote) {
+					meta = { file: parsed.file ?? meta.file, page: parsed.page, quote: parsed.quote };
+					metaByEl.set(citePill, meta);
+				} else if (!meta.quote) {
+					const inferred = extractPrecedingQuote(citePill);
+					if (inferred) {
+						meta = { ...meta, quote: inferred, quoteInferred: true };
+						metaByEl.set(citePill, meta);
+					}
+				}
+			}
 			if (meta) {
 				event.preventDefault();
 				event.stopPropagation();
 				event.stopImmediatePropagation();
-				opts.onOpenCitation({ sessionId, file: meta.file, page: meta.page, quote: meta.quote });
+				opts.onOpenCitation({
+					sessionId,
+					file: meta.file,
+					page: meta.page,
+					quote: meta.quote,
+					...(meta.quoteInferred ? { quoteInferred: true } : {}),
+				});
 				return;
 			}
 		}
