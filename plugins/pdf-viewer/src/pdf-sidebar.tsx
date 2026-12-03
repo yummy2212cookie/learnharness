@@ -121,33 +121,66 @@ function OutlineNodeRow({
 	);
 }
 
+const thumbnailCache = new Map<string, string>();
+const outlineCache = new Map<string, ResolvedOutlineItem[]>();
+
 function SmoothPageThumbnail({
+	documentKey,
 	pageNumber,
 	active,
 	colorScheme,
 	onClick,
 }: {
+	documentKey: string;
 	pageNumber: number;
 	active: boolean;
 	colorScheme: "light" | "dark";
 	onClick: () => void;
 }) {
 	const loadPdfPageProxy = usePdf((s) => s.loadPdfPageProxy);
-	const canvasRef = useRef<HTMLCanvasElement>(null);
+	const btnRef = useRef<HTMLButtonElement>(null);
+	const cacheKey = `${documentKey}#${pageNumber}`;
+	const [imgSrc, setImgSrc] = useState<string | null>(() => thumbnailCache.get(cacheKey) ?? null);
+	const [visible, setVisible] = useState(false);
 
 	useEffect(() => {
+		setImgSrc(thumbnailCache.get(cacheKey) ?? null);
+	}, [cacheKey]);
+
+	useEffect(() => {
+		const el = btnRef.current;
+		if (!el) return;
+		if (typeof IntersectionObserver === "undefined") {
+			setVisible(true);
+			return;
+		}
+		const io = new IntersectionObserver(
+			(entries) => {
+				if (entries.some((e) => e.isIntersecting)) {
+					setVisible(true);
+					io.disconnect();
+				}
+			},
+			{ rootMargin: "200px 0px" },
+		);
+		io.observe(el);
+		return () => io.disconnect();
+	}, [cacheKey]);
+
+	useEffect(() => {
+		if (!visible || imgSrc) return;
 		let cancelled = false;
 		let renderTask: { cancel?: () => void; promise: Promise<void> } | null = null;
 		void (async () => {
 			try {
 				const pageProxy = await loadPdfPageProxy(pageNumber);
-				if (cancelled || !canvasRef.current) return;
+				if (cancelled) return;
 				const base = pageProxy.getViewport({ scale: 1 });
-				const targetWidth = 196;
-				const dpr = Math.min(2, typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
-				const scale = (targetWidth * dpr * 1.4) / Math.max(1, base.width);
+				const targetWidth = 168;
+				const dpr = Math.min(1.5, typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
+				const scale = (targetWidth * dpr) / Math.max(1, base.width);
 				const viewport = pageProxy.getViewport({ scale });
-				const canvas = canvasRef.current;
+				const canvas = document.createElement("canvas");
 				canvas.width = Math.max(1, Math.round(viewport.width));
 				canvas.height = Math.max(1, Math.round(viewport.height));
 				const ctx = canvas.getContext("2d");
@@ -161,6 +194,14 @@ function SmoothPageThumbnail({
 					viewport,
 				} as unknown as Parameters<typeof pageProxy.render>[0]);
 				await renderTask.promise;
+				if (cancelled) return;
+				const url = canvas.toDataURL("image/jpeg", 0.86);
+				if (thumbnailCache.size >= 180) {
+					const oldest = thumbnailCache.keys().next().value;
+					if (oldest) thumbnailCache.delete(oldest);
+				}
+				thumbnailCache.set(cacheKey, url);
+				setImgSrc(url);
 			} catch {
 				// Ignore cancellation or render race on fast scroll
 			}
@@ -173,21 +214,28 @@ function SmoothPageThumbnail({
 				// ignore
 			}
 		};
-	}, [loadPdfPageProxy, pageNumber]);
+	}, [visible, imgSrc, loadPdfPageProxy, pageNumber, cacheKey]);
 
 	return (
 		<button
+			ref={btnRef}
 			type="button"
 			data-testid={`pdf-thumbnail-${pageNumber}`}
 			data-active={active ? "true" : "false"}
 			className="lhpv-thumb-btn"
 			onClick={onClick}
 		>
-			<canvas
-				ref={canvasRef}
-				className="lhpv-thumb-canvas"
-				style={colorScheme === "dark" ? { filter: "invert(0.88) hue-rotate(180deg)" } : undefined}
-			/>
+			{imgSrc ? (
+				<img
+					src={imgSrc}
+					alt={`Page ${pageNumber}`}
+					draggable={false}
+					className="lhpv-thumb-canvas"
+					style={colorScheme === "dark" ? { filter: "invert(0.88) hue-rotate(180deg)" } : undefined}
+				/>
+			) : (
+				<div className="lhpv-thumb-placeholder" aria-hidden="true" />
+			)}
 			<span style={{ fontSize: 10.5, color: active ? "var(--foreground)" : "var(--muted-foreground)" }}>
 				{pageNumber}
 			</span>
@@ -213,13 +261,11 @@ function renderHighlightedSnippet(result: SearchResult, fallbackQuery: string) {
 	);
 }
 
-function SidebarSearchBody({
+function SidebarSearchResults({
 	query,
-	onQueryChange,
 	onSelectResult,
 }: {
 	query: string;
-	onQueryChange: (q: string) => void;
 	onSelectResult: (result: SearchResult) => void;
 }) {
 	const { search, searchResults, isSearching } = useSearch();
@@ -239,86 +285,61 @@ function SidebarSearchBody({
 		: searchResults.fuzzyMatches;
 
 	return (
-		<>
-			<div className="lhpv-sidebar-search">
-				<div className="lhpv-search-box">
-					<SearchIcon size={13} style={{ color: "var(--muted-foreground)", flexShrink: 0 }} />
-					<input
-						type="text"
-						value={query}
-						onChange={(e) => onQueryChange(e.target.value)}
-						placeholder="Search document…"
-						aria-label="Search PDF document"
-						className="lhpv-search-input"
-					/>
-					{query && (
-						<button
-							type="button"
-							className="lhpv-icon-btn"
-							style={{ width: 18, height: 18 }}
-							aria-label="Clear search"
-							onClick={() => onQueryChange("")}
-						>
-							<XIcon size={12} />
-						</button>
-					)}
+		<div className="lhpv-sidebar-content">
+			{isSearching ? (
+				<div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--muted-foreground)", padding: 8 }}>
+					<Loader2Icon size={13} />
+					<span>Searching…</span>
 				</div>
-			</div>
-
-			{query.trim() && (
-				<div className="lhpv-sidebar-content">
-					{isSearching ? (
-						<div style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--muted-foreground)", padding: 8 }}>
-							<Loader2Icon size={13} />
-							<span>Searching…</span>
-						</div>
-					) : matches.length === 0 ? (
-						<p style={{ color: "var(--muted-foreground)", padding: 8, margin: 0 }}>
-							No matches found.
-						</p>
-					) : (
-						<div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-							<div style={{ fontSize: 10.5, color: "var(--muted-foreground)", padding: "0 4px" }}>
-								{matches.length} {matches.length === 1 ? "match" : "matches"}
-							</div>
-							{matches.slice(0, 80).map((result, idx) => (
-								<button
-									key={`${result.pageNumber}-${result.matchIndex}-${idx}`}
-									type="button"
-									className="lhpv-outline-btn"
-									style={{
-										flexDirection: "column",
-										alignItems: "flex-start",
-										border: "1px solid color-mix(in oklab, var(--border) 60%, transparent)",
-										padding: "6px 8px",
-									}}
-									onClick={() => onSelectResult(result)}
-								>
-									<span style={{ fontSize: 10, color: "var(--muted-foreground)" }}>
-										p. {result.pageNumber}
-									</span>
-									{renderHighlightedSnippet(result, query.trim())}
-								</button>
-							))}
-						</div>
-					)}
+			) : matches.length === 0 ? (
+				<p style={{ color: "var(--muted-foreground)", padding: 8, margin: 0 }}>
+					No matches found.
+				</p>
+			) : (
+				<div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+					<div style={{ fontSize: 10.5, color: "var(--muted-foreground)", padding: "0 4px" }}>
+						{matches.length} {matches.length === 1 ? "match" : "matches"}
+					</div>
+					{matches.slice(0, 80).map((result, idx) => (
+						<button
+							key={`${result.pageNumber}-${result.matchIndex}-${idx}`}
+							type="button"
+							className="lhpv-outline-btn"
+							style={{
+								flexDirection: "column",
+								alignItems: "flex-start",
+								border: "1px solid color-mix(in oklab, var(--border) 60%, transparent)",
+								padding: "6px 8px",
+							}}
+							onClick={() => onSelectResult(result)}
+						>
+							<span style={{ fontSize: 10, color: "var(--muted-foreground)" }}>
+								p. {result.pageNumber}
+							</span>
+							{renderHighlightedSnippet(result, query.trim())}
+						</button>
+					))}
 				</div>
 			)}
-		</>
+		</div>
 	);
 }
 
 export function PdfSidebar({
+	documentKey,
 	colorScheme,
 	onPulse,
 }: {
+	documentKey: string;
 	colorScheme: "light" | "dark";
 	onPulse: () => void;
 }) {
-	const [tab, setTab] = useState<PdfSidebarTab>("pages");
+	const cachedOutline = outlineCache.get(documentKey);
+	const [tab, setTab] = useState<PdfSidebarTab>(() => (cachedOutline && cachedOutline.length > 0 ? "outline" : "pages"));
 	const [query, setQuery] = useState("");
-	const [outline, setOutline] = useState<ResolvedOutlineItem[]>([]);
-	const [outlineLoaded, setOutlineLoaded] = useState(false);
+	const [searchActivated, setSearchActivated] = useState(false);
+	const [outline, setOutline] = useState<ResolvedOutlineItem[]>(() => cachedOutline ?? []);
+	const [outlineLoaded, setOutlineLoaded] = useState(() => cachedOutline !== undefined);
 
 	const pdfDocumentProxy = usePdf((s) => s.pdfDocumentProxy);
 	const currentPage = usePdf((s) => s.currentPage);
@@ -326,6 +347,13 @@ export function PdfSidebar({
 	const { jumpToPage, jumpToHighlightRects } = usePdfJump();
 
 	useEffect(() => {
+		const cached = outlineCache.get(documentKey);
+		if (cached !== undefined) {
+			setOutline(cached);
+			setOutlineLoaded(true);
+			if (cached.length > 0) setTab("outline");
+			return;
+		}
 		let cancelled = false;
 		setOutlineLoaded(false);
 		void (async () => {
@@ -333,6 +361,7 @@ export function PdfSidebar({
 			const raw = (await api?.getOutline?.()) ?? [];
 			const resolved = await resolveOutlineTree(api, raw);
 			if (!cancelled) {
+				outlineCache.set(documentKey, resolved);
 				setOutline(resolved);
 				setOutlineLoaded(true);
 				if (resolved.length > 0) setTab("outline");
@@ -341,7 +370,7 @@ export function PdfSidebar({
 		return () => {
 			cancelled = true;
 		};
-	}, [pdfDocumentProxy]);
+	}, [documentKey, pdfDocumentProxy]);
 
 	const handleSelectSearchResult = useCallback(
 		async (result: SearchResult) => {
@@ -363,15 +392,44 @@ export function PdfSidebar({
 
 	return (
 		<aside className="lhpv-sidebar" data-testid="pdf-sidebar" aria-label="PDF navigation sidebar">
-			<Search>
-				<SidebarSearchBody
-					query={query}
-					onQueryChange={setQuery}
-					onSelectResult={(r) => void handleSelectSearchResult(r)}
-				/>
-			</Search>
+			<div className="lhpv-sidebar-search">
+				<div className="lhpv-search-box">
+					<SearchIcon size={13} style={{ color: "var(--muted-foreground)", flexShrink: 0 }} />
+					<input
+						type="text"
+						value={query}
+						onChange={(e) => {
+							const next = e.target.value;
+							if (next.trim() && !searchActivated) setSearchActivated(true);
+							setQuery(next);
+						}}
+						placeholder="Search document…"
+						aria-label="Search PDF document"
+						className="lhpv-search-input"
+					/>
+					{query && (
+						<button
+							type="button"
+							className="lhpv-icon-btn"
+							style={{ width: 18, height: 18 }}
+							aria-label="Clear search"
+							onClick={() => setQuery("")}
+						>
+							<XIcon size={12} />
+						</button>
+					)}
+				</div>
+			</div>
 
-			{!query.trim() && (
+			{/* Lazy-mount Lector <Search> only once the user actually searches so opening the sidebar never blocks on full-PDF text extraction */}
+			{searchActivated && query.trim() ? (
+				<Search>
+					<SidebarSearchResults
+						query={query}
+						onSelectResult={(r) => void handleSelectSearchResult(r)}
+					/>
+				</Search>
+			) : (
 				<>
 					<div className="lhpv-sidebar-tabs" role="tablist">
 						<button
@@ -418,6 +476,7 @@ export function PdfSidebar({
 							Array.from({ length: pdfDocumentProxy?.numPages ?? 0 }, (_, idx) => idx + 1).map((pageNumber) => (
 								<SmoothPageThumbnail
 									key={pageNumber}
+									documentKey={documentKey}
 									pageNumber={pageNumber}
 									active={currentPage === pageNumber}
 									colorScheme={colorScheme}

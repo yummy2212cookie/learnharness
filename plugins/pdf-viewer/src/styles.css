@@ -459,6 +459,15 @@
 	border-radius: 4px;
 	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
 	background: #ffffff;
+	display: block;
+}
+
+.lhpv-thumb-placeholder {
+	width: 100%;
+	aspect-ratio: 1 / 1.414;
+	border-radius: 4px;
+	background: color-mix(in oklab, var(--muted) 65%, var(--background));
+	border: 1px solid color-mix(in oklab, var(--border) 60%, transparent);
 }
 
 /* Floating menus & popovers */
@@ -734,11 +743,26 @@ html.lhpv-side-opening [data-testid="side-thread-popover"]:not([data-lhpv-anchor
 	pointer-events: none !important;
 }
 
-/* Native SideThreadPopover readability & selection anchoring over bright PDF pages */
-[data-testid="side-thread-popover"].lhpv-side-popover-enhanced {
-	background-color: color-mix(in oklab, var(--popover) 95%, transparent) !important;
-	border-color: color-mix(in oklab, var(--border) 90%, transparent) !important;
-	box-shadow: 0 24px 48px rgba(0, 0, 0, 0.45) !important;
+/* Native SideThreadPopover readability, crisp button hovers & selection anchoring over bright PDF pages */
+:is([data-testid="side-thread-popover"].lhpv-side-popover-enhanced, body:has([data-plugin-side-panel="pdf-viewer"]) [data-testid="side-thread-popover"]) {
+	background-color: color-mix(in oklab, var(--background) 93%, var(--popover)) !important;
+	border-color: color-mix(in oklab, var(--border) 95%, transparent) !important;
+	box-shadow: 0 24px 48px rgba(0, 0, 0, 0.52) !important;
+}
+
+:is([data-testid="side-thread-popover"].lhpv-side-popover-enhanced, body:has([data-plugin-side-panel="pdf-viewer"]) [data-testid="side-thread-popover"]) :is([data-testid="side-thread-header"] button, [data-testid="side-dictation-toggle"], button[aria-label="Send side question"], button[aria-label="Stop side answer"]):not(:disabled) {
+	cursor: pointer;
+	transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+
+:is([data-testid="side-thread-popover"].lhpv-side-popover-enhanced, body:has([data-plugin-side-panel="pdf-viewer"]) [data-testid="side-thread-popover"]) :is([data-testid="side-thread-header"] button, [data-testid="side-dictation-toggle"], button[aria-label="Stop side answer"]):not(:disabled):hover {
+	background-color: color-mix(in oklab, var(--foreground) 14%, transparent) !important;
+	color: var(--foreground) !important;
+}
+
+:is([data-testid="side-thread-popover"].lhpv-side-popover-enhanced, body:has([data-plugin-side-panel="pdf-viewer"]) [data-testid="side-thread-popover"]) button[aria-label="Send side question"]:not(:disabled):hover {
+	opacity: 0.84 !important;
+	filter: brightness(1.06);
 }
 
 [data-testid="side-thread-popover"][data-lhpv-anchored="true"] {
@@ -775,7 +799,7 @@ html.lhpv-side-opening [data-testid="side-thread-popover"]:not([data-lhpv-anchor
 }
 
 .lhpv-side-quote-btn:hover {
-	background: color-mix(in oklab, var(--accent) 55%, transparent);
+	background: color-mix(in oklab, var(--foreground) 12%, transparent);
 }
 
 .lhpv-side-quote-source {
@@ -811,6 +835,6 @@ html.lhpv-side-opening [data-testid="side-thread-popover"]:not([data-lhpv-anchor
 }
 
 .lhpv-side-quote-dismiss:hover {
-	background: var(--accent);
+	background: color-mix(in oklab, var(--foreground) 14%, transparent);
 	color: var(--foreground);
 }

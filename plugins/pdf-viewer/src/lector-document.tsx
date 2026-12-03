@@ -1154,7 +1154,7 @@ export function LectorDocument({
 						</Pages>
 					</div>
 
-					{sidebarOpen && <PdfSidebar colorScheme={colorScheme} onPulse={handlePulse} />}
+					{sidebarOpen && <PdfSidebar documentKey={documentKey} colorScheme={colorScheme} onPulse={handlePulse} />}
 				</div>
 			</Root>
 		</AnnotationsStoreProvider>
