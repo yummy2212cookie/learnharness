@@ -614,12 +614,56 @@ export function installTranscriptObservers(opts: {
 		}
 	};
 
+	/** Recover `#pdf-cite?...` links that rehype-harden rendered as `<span class="text-gray-500">label [blocked]</span>`
+	 *  when an LLM forgot to percent-encode a non-ASCII character (e.g. German umlaut) in the fragment. */
+	const upgradeBlockedCitationSpans = (sessionId: string | null) => {
+		if (!sessionId || !opts.hasSessionPdfs(sessionId)) return;
+		const spans = document.querySelectorAll<HTMLSpanElement>(
+			".lh-source-passage span.text-gray-500, [data-testid='side-helper-message'] span.text-gray-500",
+		);
+		if (spans.length === 0) return;
+		const sessionCitations = opts.getSessionCitations(sessionId);
+		for (const span of spans) {
+			if (span.dataset.lhpvEnhanced === "1") continue;
+			const raw = (span.textContent ?? "").trim();
+			if (!raw.endsWith("[blocked]")) continue;
+			const cleanLabel = raw.replace(/\s*\[blocked\]\s*$/, "").trim();
+			if (!cleanLabel) continue;
+			const normLabel = normalizePillLabel(cleanLabel);
+			const msgId = span.closest<HTMLElement>("[data-source-message-id]")?.dataset.sourceMessageId ?? "";
+			const matched = sessionCitations.find(
+				(c) =>
+					(!msgId || !c.messageId || c.messageId === msgId) &&
+					(c.label === cleanLabel || normalizePillLabel(c.label) === normLabel),
+			);
+			const fallback = matched ? null : parseLabelFallback(cleanLabel);
+			if (!matched && !fallback) continue;
+			const meta: PillMeta = matched
+				? {
+						file: matched.file,
+						page: matched.page,
+						...(matched.endPage ? { endPage: matched.endPage } : {}),
+						quote: matched.quote ?? extractPrecedingQuote(span),
+						...(!matched.quote ? { quoteInferred: true } : {}),
+					}
+				: {
+						...fallback!,
+						...(extractPrecedingQuote(span) ? { quote: extractPrecedingQuote(span), quoteInferred: true } : {}),
+					};
+			span.dataset.lhpvRawLabel = cleanLabel;
+			span.setAttribute("role", "button");
+			span.setAttribute("tabindex", "0");
+			applyPillPresentation(span, cleanLabel, meta, sessionId);
+		}
+	};
+
 	const scan = () => {
 		const sessionId = opts.getSessionId();
 		const links = document.querySelectorAll<HTMLAnchorElement>('a[href^="#pdf-cite?"]');
 		for (const a of links) enhanceLink(a, sessionId);
 
 		enhanceStreamdownButtons(sessionId);
+		upgradeBlockedCitationSpans(sessionId);
 		upgradePlainTextCitations(sessionId);
 
 		const pdfChips = document.querySelectorAll<HTMLElement>('[data-session-find-root] span[role="img"][title]');
@@ -774,11 +818,35 @@ export function installTranscriptObservers(opts: {
 					quote: parsed.quote,
 				};
 				metaByEl.set(citePill, meta);
-			} else if (!meta.quote) {
-				const inferred = extractPrecedingQuote(citePill);
-				if (inferred) {
-					meta = { ...meta, quote: inferred, quoteInferred: true };
+			} else {
+				// Also check cached backend session citations by messageId + label + page
+				const sid = opts.getSessionId();
+				const rawLabel = (citePill.dataset.lhpvRawLabel ?? citePill.textContent ?? "").trim();
+				const normLabel = normalizePillLabel(rawLabel);
+				const msgId = citePill.closest<HTMLElement>("[data-source-message-id]")?.dataset.sourceMessageId ?? "";
+				const backendMatch = sid
+					? opts.getSessionCitations(sid).find(
+							(c) =>
+								Boolean(c.quote) &&
+								c.page === meta!.page &&
+								(!msgId || !c.messageId || c.messageId === msgId) &&
+								(c.label === rawLabel || normalizePillLabel(c.label) === normLabel),
+						)
+					: undefined;
+				if (backendMatch?.quote) {
+					meta = {
+						file: backendMatch.file ?? meta.file,
+						page: backendMatch.page,
+						...(backendMatch.endPage ? { endPage: backendMatch.endPage } : meta.endPage ? { endPage: meta.endPage } : {}),
+						quote: backendMatch.quote,
+					};
 					metaByEl.set(citePill, meta);
+				} else if (!meta.quote) {
+					const inferred = extractPrecedingQuote(citePill);
+					if (inferred) {
+						meta = { ...meta, quote: inferred, quoteInferred: true };
+						metaByEl.set(citePill, meta);
+					}
 				}
 			}
 		}

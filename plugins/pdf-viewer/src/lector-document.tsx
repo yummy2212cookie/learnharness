@@ -569,6 +569,29 @@ function AnnotationEditorCard({
 	);
 }
 
+/** Try to infer a printed-page vs PDF-page offset (e.g. `| 13 |` or `Seite 13` on PDF page 19 => +6). */
+function inferPrintedPageOffset(rawText: string, pdfPage: number): number | null {
+	const head = rawText.slice(0, 120);
+	const tail = rawText.slice(-120);
+	const patterns = [
+		/\|\s*(\d{1,4})\s*\|/,
+		/(?:^|\s)(?:Seite|Page|p\.)\s*(\d{1,4})(?:\s|$)/i,
+		/^\s*(\d{1,4})\s+/,
+		/\s+(\d{1,4})\s*$/,
+	];
+	for (const sample of [head, tail]) {
+		for (const re of patterns) {
+			const m = re.exec(sample);
+			if (!m) continue;
+			const printed = Number.parseInt(m[1]!, 10);
+			if (!Number.isFinite(printed) || printed < 1) continue;
+			const delta = pdfPage - printed;
+			if (delta >= 1 && delta <= 30) return delta;
+		}
+	}
+	return null;
+}
+
 function CitationHighlightController({
 	targetPage,
 	highlightText,
@@ -588,31 +611,50 @@ function CitationHighlightController({
 	const totalPages = usePdf((s) => s.pdfDocumentProxy.numPages);
 	const loadPdfPageProxy = usePdf((s) => s.loadPdfPageProxy);
 	const setHighlight = usePdf((s) => s.setHighlight);
-	const { jumpToPage, jumpToHighlightRects } = usePdfJump();
+	const { jumpToPage, jumpToHighlightRects, scrollToHighlightRects } = usePdfJump();
 	const lastHandledRef = useRef<number>(-1);
+
+	// Keep latest callbacks in a ref so Lector callback identity churn never aborts an in-flight highlight lookup.
+	const cbRef = useRef({
+		loadPdfPageProxy,
+		setHighlight,
+		jumpToPage,
+		jumpToHighlightRects,
+		scrollToHighlightRects,
+		onStatusChange,
+		onPulse,
+	});
+	cbRef.current = {
+		loadPdfPageProxy,
+		setHighlight,
+		jumpToPage,
+		jumpToHighlightRects,
+		scrollToHighlightRects,
+		onStatusChange,
+		onPulse,
+	};
 
 	useEffect(() => {
 		if (!virtualizer || totalPages <= 0) return;
 		if (targetPage === null && !highlightText) {
-			setHighlight([]);
-			onStatusChange({ kind: "idle" });
+			cbRef.current.setHighlight([]);
+			cbRef.current.onStatusChange({ kind: "idle" });
 			return;
 		}
 		if (lastHandledRef.current === highlightRequestId) return;
-		lastHandledRef.current = highlightRequestId;
 
 		const clampedPage = Math.max(1, Math.min(totalPages, targetPage ?? 1));
 		const query = highlightText?.trim() ?? "";
 
 		if (!query) {
-			setHighlight([]);
-			onStatusChange({ kind: "idle" });
+			cbRef.current.setHighlight([]);
+			cbRef.current.onStatusChange({ kind: "idle" });
 			const abort = new AbortController();
 			let raf1 = 0;
 			let raf2 = 0;
 			void (async () => {
 				try {
-					await loadPdfPageProxy(clampedPage);
+					await cbRef.current.loadPdfPageProxy(clampedPage);
 				} catch {
 					// best-effort preload
 				}
@@ -620,7 +662,8 @@ function CitationHighlightController({
 				raf1 = window.requestAnimationFrame(() => {
 					raf2 = window.requestAnimationFrame(() => {
 						if (!abort.signal.aborted) {
-							jumpToPage(clampedPage, { align: "start", behavior: "smooth" });
+							lastHandledRef.current = highlightRequestId;
+							cbRef.current.jumpToPage(clampedPage, { align: "start", behavior: "smooth" });
 						}
 					});
 				});
@@ -633,67 +676,104 @@ function CitationHighlightController({
 		}
 
 		const abort = new AbortController();
-		onStatusChange({ kind: "searching", page: clampedPage });
+		let settleRaf = 0;
+		cbRef.current.onStatusChange({ kind: "searching", page: clampedPage });
+
+		const tryMatchOnPage = async (pageNum: number) => {
+			const pageProxy = await cbRef.current.loadPdfPageProxy(pageNum);
+			if (abort.signal.aborted) return null;
+			const { rawText, lineBreakOffsets } = await extractPageRawText(
+				pageProxy as unknown as Parameters<typeof extractPageRawText>[0],
+				abort.signal,
+			);
+			if (abort.signal.aborted) return null;
+			const match = findTextMatchOnPage(rawText, query, { lineBreakOffsets });
+			return { pageNum, pageProxy, rawText, match };
+		};
 
 		void (async () => {
 			try {
-				const pageProxy = await loadPdfPageProxy(clampedPage);
-				if (abort.signal.aborted) return;
-				const { rawText, lineBreakOffsets } = await extractPageRawText(
-					pageProxy as unknown as Parameters<typeof extractPageRawText>[0],
-					abort.signal,
-				);
+				let found = await tryMatchOnPage(clampedPage);
 				if (abort.signal.aborted) return;
 
-				const match = findTextMatchOnPage(rawText, query, { lineBreakOffsets });
-				if (!match) {
-					setHighlight([]);
-					onStatusChange(highlightInferred ? { kind: "idle" } : { kind: "page-only", page: clampedPage });
-					jumpToPage(clampedPage, { align: "start", behavior: "smooth" });
+				// If not found on the cited page, check nearby pages (±1, ±2) and any printed-vs-PDF page offset
+				if (!found?.match) {
+					const candidates: number[] = [];
+					const pushCandidate = (p: number) => {
+						if (p >= 1 && p <= totalPages && p !== clampedPage && !candidates.includes(p)) {
+							candidates.push(p);
+						}
+					};
+					pushCandidate(clampedPage + 1);
+					pushCandidate(clampedPage - 1);
+					const offset = found ? inferPrintedPageOffset(found.rawText, clampedPage) : null;
+					if (offset) {
+						pushCandidate(clampedPage + offset);
+						pushCandidate(clampedPage + offset + 1);
+						pushCandidate(clampedPage + offset - 1);
+					}
+					pushCandidate(clampedPage + 2);
+					pushCandidate(clampedPage - 2);
+
+					for (const candidatePage of candidates) {
+						const attempt = await tryMatchOnPage(candidatePage);
+						if (abort.signal.aborted) return;
+						if (attempt?.match) {
+							found = attempt;
+							break;
+						}
+					}
+				}
+
+				if (!found?.match) {
+					lastHandledRef.current = highlightRequestId;
+					cbRef.current.setHighlight([]);
+					cbRef.current.onStatusChange(highlightInferred ? { kind: "idle" } : { kind: "page-only", page: clampedPage });
+					cbRef.current.jumpToPage(clampedPage, { align: "start", behavior: "smooth" });
 					return;
 				}
 
-				const rects = await calculateHighlightRects(pageProxy, {
-					pageNumber: clampedPage,
-					text: rawText,
-					matchIndex: match.matchIndex,
-					matchLength: match.matchLength,
+				const rects = await calculateHighlightRects(found.pageProxy, {
+					pageNumber: found.pageNum,
+					text: found.rawText,
+					matchIndex: found.match.matchIndex,
+					matchLength: found.match.matchLength,
 					searchText: query,
 				});
 				if (abort.signal.aborted) return;
 
 				if (rects.length > 0) {
-					jumpToHighlightRects(rects, "pixels", "center");
-					onStatusChange({ kind: "matched", page: clampedPage, rects });
-					onPulse();
+					lastHandledRef.current = highlightRequestId;
+					cbRef.current.setHighlight(rects);
+					cbRef.current.jumpToHighlightRects(rects, "pixels", "center");
+					cbRef.current.onStatusChange({ kind: "matched", page: found.pageNum, rects });
+					cbRef.current.onPulse();
+					// Re-center once after layout/virtualizer settles (important on initial panel open)
+					settleRaf = window.requestAnimationFrame(() => {
+						if (!abort.signal.aborted) {
+							cbRef.current.scrollToHighlightRects(rects, "pixels", "center");
+						}
+					});
 				} else {
-					setHighlight([]);
-					onStatusChange(highlightInferred ? { kind: "idle" } : { kind: "page-only", page: clampedPage });
-					jumpToPage(clampedPage, { align: "start", behavior: "smooth" });
+					lastHandledRef.current = highlightRequestId;
+					cbRef.current.setHighlight([]);
+					cbRef.current.onStatusChange(highlightInferred ? { kind: "idle" } : { kind: "page-only", page: clampedPage });
+					cbRef.current.jumpToPage(clampedPage, { align: "start", behavior: "smooth" });
 				}
 			} catch {
 				if (abort.signal.aborted) return;
-				setHighlight([]);
-				onStatusChange(highlightInferred ? { kind: "idle" } : { kind: "page-only", page: clampedPage });
-				jumpToPage(clampedPage, { align: "start", behavior: "smooth" });
+				lastHandledRef.current = highlightRequestId;
+				cbRef.current.setHighlight([]);
+				cbRef.current.onStatusChange(highlightInferred ? { kind: "idle" } : { kind: "page-only", page: clampedPage });
+				cbRef.current.jumpToPage(clampedPage, { align: "start", behavior: "smooth" });
 			}
 		})();
 
-		return () => abort.abort();
-	}, [
-		virtualizer,
-		totalPages,
-		targetPage,
-		highlightText,
-		highlightInferred,
-		highlightRequestId,
-		loadPdfPageProxy,
-		setHighlight,
-		jumpToPage,
-		jumpToHighlightRects,
-		onStatusChange,
-		onPulse,
-	]);
+		return () => {
+			abort.abort();
+			if (settleRaf) window.cancelAnimationFrame(settleRaf);
+		};
+	}, [virtualizer, totalPages, targetPage, highlightText, highlightInferred, highlightRequestId]);
 
 	return null;
 }
