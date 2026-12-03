@@ -22,6 +22,11 @@ import {
 	type DomSidePanelHandle,
 	type SessionCitationMeta,
 } from "./dom-bridge.ts";
+import {
+	disposePreviewCache,
+	getCachedPdfMetadata,
+	loadCitationPreview,
+} from "./pdf-preview.ts";
 import { PdfViewerPanel, type PdfPanelState } from "./viewer-panel.tsx";
 
 const PDF_ICON_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>`;
@@ -66,7 +71,23 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 
 	const currentSessionId = () => sessionIdFromPathname(ctx.app.pathname());
 
+	const fetchSessionPdfs = async (sessionId: string): Promise<SessionPdf[]> => {
+		try {
+			const res = await ctx.call<{ pdfs: SessionPdf[] }>("get-session-pdfs", { sessionId });
+			const pdfs = Array.isArray(res?.pdfs) ? res.pdfs : [];
+			knownPdfsBySession.set(sessionId, pdfs);
+			return pdfs;
+		} catch {
+			return knownPdfsBySession.get(sessionId) ?? [];
+		}
+	};
+
 	const refreshSessionCitations = (sessionId: string) => {
+		if (!knownPdfsBySession.has(sessionId)) {
+			void fetchSessionPdfs(sessionId).then(() => {
+				if (!disposed && !ctx.signal.aborted) transcriptObservers.scanNow();
+			});
+		}
 		void ctx
 			.call<{ citations: SessionCitationMeta[] }>("get-session-citations", { sessionId })
 			.then((res) => {
@@ -89,17 +110,68 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 	});
 	cleanups.push(() => sideQuestionBridge.dispose());
 
+	const probedPdfSessions = new Set<string>();
+
 	const transcriptObservers = installTranscriptObservers({
 		getSessionId: currentSessionId,
-		hasSessionPdfs: (sid) =>
-			(knownPdfsBySession.get(sid)?.length ?? 0) > 0 ||
-			panels.has(sid) ||
-			document.querySelector('[data-lhpv-file-chip="1"]') !== null,
+		hasSessionPdfs: (sid) => {
+			if (!probedPdfSessions.has(sid)) {
+				probedPdfSessions.add(sid);
+				void fetchSessionPdfs(sid).then((pdfs) => {
+					if (pdfs.length > 0 && !disposed && !ctx.signal.aborted) {
+						transcriptObservers.scanNow();
+					}
+				});
+			}
+			return (
+				(knownPdfsBySession.get(sid)?.length ?? 0) > 0 ||
+				panels.has(sid) ||
+				document.querySelector('[data-lhpv-file-chip="1"]') !== null
+			);
+		},
 		getSessionCitations: (sid) => citationsBySession.get(sid) ?? [],
 		requestSessionCitations: refreshSessionCitations,
 		getActiveHighlightKey: () => activeHighlightKey,
 		resolveKey: (sessionId, file, page, quote) =>
 			`${sessionId}:${resolveSessionPdfPath(file, knownPdfsBySession.get(sessionId) ?? [], null) ?? ""}:${page ?? 1}:${quote ?? ""}`,
+		getQuickCitationPreview: (req) => {
+			const sessionPdfs = knownPdfsBySession.get(req.sessionId) ?? [];
+			const resolved = resolveSessionPdfPath(
+				req.file,
+				sessionPdfs,
+				panels.get(req.sessionId)?.state.activePdfPath,
+			);
+			const fileName = resolved ? filePathLabel(resolved) : req.file ? filePathLabel(req.file) : "PDF document";
+			const cachedMeta = resolved ? getCachedPdfMetadata(resolved) : undefined;
+			return {
+				fileName,
+				title: cachedMeta?.title ?? fileName,
+				titleIsFileName: !cachedMeta?.title,
+				author: cachedMeta?.author,
+				year: cachedMeta?.year,
+				multiplePdfs: sessionPdfs.length > 1,
+				page: req.page,
+				endPage: req.endPage,
+				paragraphs: req.quote ? [req.quote] : [],
+			};
+		},
+		loadCitationPreview: async (req) => {
+			let sessionPdfs = knownPdfsBySession.get(req.sessionId) ?? [];
+			if (sessionPdfs.length === 0) {
+				sessionPdfs = await fetchSessionPdfs(req.sessionId);
+			}
+			const resolved = resolveSessionPdfPath(
+				req.file,
+				sessionPdfs,
+				panels.get(req.sessionId)?.state.activePdfPath,
+			);
+			if (!resolved) return null;
+			const preview = await loadCitationPreview(ctx, resolved, req.page, req.endPage, req.quote);
+			return {
+				...preview,
+				multiplePdfs: sessionPdfs.length > 1,
+			};
+		},
 		onOpenCitation: (req) => {
 			if (!settings.autoOpenOnCitation && !panels.has(req.sessionId)) return;
 			void openOrUpdatePanel({
@@ -120,6 +192,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 		},
 	});
 	cleanups.push(() => transcriptObservers.dispose());
+	cleanups.push(() => disposePreviewCache());
 	cleanups.push(
 		ctx.onAppEvent((event) => {
 			if (event.type === "record-changed" || event.type === "turn-settled") {
@@ -211,17 +284,6 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 				},
 			}),
 		);
-	};
-
-	const fetchSessionPdfs = async (sessionId: string): Promise<SessionPdf[]> => {
-		try {
-			const res = await ctx.call<{ pdfs: SessionPdf[] }>("get-session-pdfs", { sessionId });
-			const pdfs = Array.isArray(res?.pdfs) ? res.pdfs : [];
-			knownPdfsBySession.set(sessionId, pdfs);
-			return pdfs;
-		} catch {
-			return knownPdfsBySession.get(sessionId) ?? [];
-		}
 	};
 
 	const openOrUpdatePanel = async (opts: {

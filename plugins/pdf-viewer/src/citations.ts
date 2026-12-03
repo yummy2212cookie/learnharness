@@ -858,6 +858,7 @@ export interface ExtractedSessionCitation {
 	label: string;
 	file?: string;
 	page: number;
+	endPage?: number;
 	quote?: string;
 }
 
@@ -906,6 +907,7 @@ export function extractSessionCitations(record: {
 				label,
 				...(parsed.file ? { file: parsed.file } : {}),
 				page: parsed.page,
+				...(parsed.endPage ? { endPage: parsed.endPage } : {}),
 				...(parsed.quote ? { quote: parsed.quote } : {}),
 			});
 		}

@@ -4,6 +4,7 @@ import type { PluginFrontendContext } from "learnharness-plugin-api";
 import { filePathLabel, type SessionPdf } from "./citations.ts";
 import { useDismissOnOutsideClick } from "./dismiss.ts";
 import { LectorDocument, type PdfSelectionPayload } from "./lector-document.tsx";
+import { loadCachedPdfBytes, pdfBytesCache } from "./pdf-preview.ts";
 
 export interface PdfPanelState {
 	sessionId: string;
@@ -24,17 +25,6 @@ export interface PdfPanelCallbacks {
 	onClosePanel: () => void;
 	onAddToChat: (payload: PdfSelectionPayload) => boolean;
 	onAskPassage: (payload: PdfSelectionPayload) => boolean;
-}
-
-const pdfBytesCache = new Map<string, Uint8Array>();
-
-function base64ToBytes(base64: string): Uint8Array {
-	const binary = window.atob(base64);
-	const bytes = new Uint8Array(binary.length);
-	for (let i = 0; i < binary.length; i++) {
-		bytes[i] = binary.charCodeAt(i);
-	}
-	return bytes;
 }
 
 export function PdfViewerPanel({
@@ -123,16 +113,9 @@ export function PdfViewerPanel({
 		setLoading(true);
 		setError(null);
 		setBytes(null);
-		void ctx
-			.call<{ base64: string }>("read-pdf", { path: activePath })
-			.then((res) => {
+		void loadCachedPdfBytes(ctx, activePath)
+			.then((decoded) => {
 				if (cancelled) return;
-				const decoded = base64ToBytes(res.base64);
-				if (pdfBytesCache.size >= 8) {
-					const oldest = pdfBytesCache.keys().next().value;
-					if (oldest) pdfBytesCache.delete(oldest);
-				}
-				pdfBytesCache.set(activePath, decoded);
 				setBytes(decoded);
 				setLoading(false);
 			})

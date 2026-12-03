@@ -166,14 +166,35 @@ export interface SessionCitationMeta {
 	label: string;
 	file?: string;
 	page: number;
+	endPage?: number;
 	quote?: string;
+}
+
+export interface CitationHoverPreview {
+	fileName: string;
+	title: string;
+	titleIsFileName: boolean;
+	author?: string;
+	year?: string;
+	multiplePdfs?: boolean;
+	page: number;
+	endPage?: number;
+	paragraphs: string[];
+}
+
+interface PillMeta {
+	file?: string;
+	page: number;
+	endPage?: number;
+	quote?: string;
+	quoteInferred?: boolean;
 }
 
 /**
  * 2 & 3. Enhance inline `#pdf-cite?...` links rendered by Streamdown
  *    (either `<a href="#pdf-cite?...">` or `<button data-streamdown="link">`),
- *    clickable `.pdf` FilePathChip spans in the transcript, and PDF citation
- *    chips in the composer & transcript — zero core hooks.
+ *    plain/bracketed page references in prose & headings, citation hover preview
+ *    cards, clickable `.pdf` FilePathChip spans, and PDF citation chips — zero core hooks.
  */
 export function installTranscriptObservers(opts: {
 	getSessionId: () => string | null;
@@ -182,11 +203,25 @@ export function installTranscriptObservers(opts: {
 	requestSessionCitations: (sessionId: string) => void;
 	getActiveHighlightKey: () => string;
 	resolveKey: (sessionId: string, file?: string, page?: number, quote?: string) => string;
+	getQuickCitationPreview?: (req: {
+		sessionId: string;
+		file?: string;
+		page: number;
+		endPage?: number;
+		quote?: string;
+	}) => CitationHoverPreview | null;
+	loadCitationPreview?: (req: {
+		sessionId: string;
+		file?: string;
+		page: number;
+		endPage?: number;
+		quote?: string;
+	}) => Promise<CitationHoverPreview | null>;
 	onOpenCitation: (req: { sessionId: string; file?: string; page: number; quote?: string; quoteInferred?: boolean }) => void;
 	onOpenFile: (req: { sessionId: string; path: string; page?: number; quote?: string }) => void;
 }): { syncActivePills: () => void; scanNow: () => void; dispose: () => void } {
 	const citeMap = loadCiteMap();
-	const metaByEl = new WeakMap<HTMLElement, { file?: string; page: number; quote?: string; quoteInferred?: boolean }>();
+	const metaByEl = new WeakMap<HTMLElement, PillMeta>();
 	const lastRequestedUnquotedCountBySession = new Map<string, number>();
 
 	const normalizePillLabel = (raw: string): string =>
@@ -282,18 +317,29 @@ export function installTranscriptObservers(opts: {
 		return null;
 	};
 
-	const parseLabelFallback = (label: string): { file?: string; page: number } | null => {
-		const withFile = /^([^,\]]+\.pdf)\s*,\s*(?:p\.|pp\.|S\.|page)\s*(\d+)/i.exec(label.trim());
-		if (withFile) return { file: withFile[1]!.trim(), page: Number.parseInt(withFile[2]!, 10) };
-		const bare = /^(?:p\.|pp\.|S\.|page)\s*(\d+)/i.exec(label.trim());
-		if (bare) return { page: Number.parseInt(bare[1]!, 10) };
+	const parseLabelFallback = (label: string): { file?: string; page: number; endPage?: number } | null => {
+		const cleaned = label.trim().replace(/^(?:vgl\.|siehe|see|cf\.)\s+/i, "");
+		const withFile =
+			/^([^,\]]+\.pdf)\s*,\s*(?:pp?\.|pages?|S\.|Seiten?|pág(?:s)?\.)\s*(\d{1,5})(?:\s*[–-]\s*(\d{1,5}))?/i.exec(cleaned);
+		if (withFile) {
+			const page = Number.parseInt(withFile[2]!, 10);
+			const end = withFile[3] ? Number.parseInt(withFile[3], 10) : undefined;
+			return { file: withFile[1]!.trim(), page, ...(end && end > page ? { endPage: end } : {}) };
+		}
+		const bare =
+			/^(?:pp?\.|pages?|S\.|Seiten?|pág(?:s)?\.)\s*(\d{1,5})(?:\s*[–-]\s*(\d{1,5}))?/i.exec(cleaned);
+		if (bare) {
+			const page = Number.parseInt(bare[1]!, 10);
+			const end = bare[2] ? Number.parseInt(bare[2], 10) : undefined;
+			return { page, ...(end && end > page ? { endPage: end } : {}) };
+		}
 		return null;
 	};
 
 	const applyPillPresentation = (
 		el: HTMLElement,
 		rawText: string,
-		meta: { file?: string; page: number; quote?: string; quoteInferred?: boolean },
+		meta: PillMeta,
 		sessionId: string | null,
 	) => {
 		metaByEl.set(el, meta);
@@ -317,9 +363,16 @@ export function installTranscriptObservers(opts: {
 		if (meta.file) el.setAttribute("data-pdf-file", meta.file);
 		el.setAttribute("data-pdf-page", String(meta.page));
 		if (meta.quote) el.setAttribute("data-pdf-quote", meta.quote);
-		el.title = meta.quote && !meta.quoteInferred
+		const ariaLabel = meta.quote && !meta.quoteInferred
 			? `${meta.file ? `${filePathLabel(meta.file)}, ` : ""}p. ${meta.page} — “${meta.quote}”`
 			: `${meta.file ? `${filePathLabel(meta.file)}, ` : ""}p. ${meta.page}`;
+		el.setAttribute("aria-label", ariaLabel);
+		// Suppress native browser title tooltip so our rich citation hover card owns hover preview
+		if (opts.getQuickCitationPreview || opts.loadCitationPreview) {
+			el.removeAttribute("title");
+		} else {
+			el.title = ariaLabel;
+		}
 
 		const activeKey = opts.getActiveHighlightKey();
 		const myKey = sessionId ? opts.resolveKey(sessionId, meta.file, meta.page, meta.quote) : "";
@@ -337,6 +390,7 @@ export function installTranscriptObservers(opts: {
 			{
 				file: parsed.file,
 				page: parsed.page,
+				...(parsed.endPage ? { endPage: parsed.endPage } : {}),
 				quote: parsed.quote ?? inferred,
 				...(inferred ? { quoteInferred: true } : {}),
 			},
@@ -370,6 +424,7 @@ export function installTranscriptObservers(opts: {
 						{
 							file: parsed.file,
 							page: parsed.page,
+							...(parsed.endPage ? { endPage: parsed.endPage } : {}),
 							quote: parsed.quote ?? inferred,
 							...(inferred ? { quoteInferred: true } : {}),
 						},
@@ -403,6 +458,7 @@ export function installTranscriptObservers(opts: {
 					{
 						file: c.file,
 						page: c.page,
+						...(c.endPage ? { endPage: c.endPage } : {}),
 						quote: c.quote ?? inferred,
 						...(inferred ? { quoteInferred: true } : {}),
 					},
@@ -466,10 +522,17 @@ export function installTranscriptObservers(opts: {
 		// Avoid mutating text nodes while the assistant is actively streaming a response
 		if (document.querySelector('[data-testid="stop-button"], [aria-label="Stop generating"]')) return;
 
-		const containers = document.querySelectorAll<HTMLElement>(".lh-source-passage p, .lh-source-passage li");
-		// Match either raw unescaped `[label](#pdf-cite?...)` OR parenthetical `(p. 13)` / `(S. 13)` / `(file.pdf, p. 13)`
+		const containers = document.querySelectorAll<HTMLElement>(
+			'.lh-source-passage :is(p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th), [data-testid="side-helper-message"] :is(p, li, h1, h2, h3, h4, h5, h6, blockquote)',
+		);
+		// Match:
+		// 1. Raw unescaped `[label](#pdf-cite?...)`
+		// 2. Parenthetical `(p. 13)`, `(page 72-73)`, `(S. 13)`, `(file.pdf, p. 13)`, `(vgl. S. 13 f.)`
+		// 3. Square-bracketed `[page 72-73]`, `[p. 13]`, `[S. 13-14]`, `[file.pdf, page 72-73]` (not followed by `(`)
 		const combinedRe =
-			/\[([^\]]+)\]\((#pdf-cite\?[^)\r\n]+)\)|\(([^()\r\n]*?\.pdf\s*,\s*)?(?:pp?\.|pages?|S\.|Seiten?)\s*(\d{1,5})(?:\s*[–-]\s*\d{1,5})?\)/gi;
+			/\[([^\]]+)\]\((#pdf-cite\?[^)\r\n]+)\)|\((?:(?:vgl\.|siehe|see|cf\.)\s+)?([^()\r\n]*?\.pdf\s*,\s*)?(?:pp?\.|pages?|S\.|Seiten?|pág(?:s)?\.)\s*(\d{1,5})(?:\s*[–-]\s*(\d{1,5}))?(?:\s*ff?\.)?\)|\[(?:(?:vgl\.|siehe|see|cf\.)\s+)?([^[\]\r\n]*?\.pdf\s*,\s*)?(?:pp?\.|pages?|S\.|Seiten?|pág(?:s)?\.)\s*(\d{1,5})(?:\s*[–-]\s*(\d{1,5}))?(?:\s*ff?\.)?\](?!\()/gi;
+		const quickCheckRe =
+			/(?:[([]\s*(?:(?:vgl\.|siehe|see|cf\.)\s+)?(?:[^()[\]\r\n]*?\.pdf\s*,\s*)?(?:pp?\.|pages?|S\.|Seiten?|pág(?:s)?\.)\s*\d)/i;
 
 		for (const container of containers) {
 			if (container.dataset.lhpvTextScanned === container.textContent) continue;
@@ -479,7 +542,7 @@ export function installTranscriptObservers(opts: {
 				const parent = n.parentElement;
 				if (!parent) continue;
 				if (parent.closest("code, pre, .katex, a, button, [data-testid='pdf-citation-pill']")) continue;
-				if (n.nodeValue && (n.nodeValue.includes("#pdf-cite?") || /\((?:[^()]*\.pdf\s*,\s*)?(?:pp?\.|pages?|S\.|Seiten?)\s*\d/i.test(n.nodeValue))) {
+				if (n.nodeValue && (n.nodeValue.includes("#pdf-cite?") || quickCheckRe.test(n.nodeValue))) {
 					textNodes.push(n as Text);
 				}
 			}
@@ -496,7 +559,7 @@ export function installTranscriptObservers(opts: {
 					const fullMatch = match[0];
 					const start = match.index;
 					let label: string;
-					let meta: { file?: string; page: number; quote?: string } | null = null;
+					let meta: PillMeta | null = null;
 
 					if (match[1] && match[2]) {
 						// Unescaped raw markdown `#pdf-cite?...` link
@@ -507,14 +570,24 @@ export function installTranscriptObservers(opts: {
 						);
 						if (!parsed) continue;
 						label = match[1].trim();
-						meta = { file: parsed.file, page: parsed.page, quote: parsed.quote };
-					} else if (match[4]) {
-						// Plain parenthetical `(p. 13)` / `(S. 13)` / `(Skript.pdf, p. 13)`
-						const page = Number.parseInt(match[4], 10);
+						meta = {
+							file: parsed.file,
+							page: parsed.page,
+							...(parsed.endPage ? { endPage: parsed.endPage } : {}),
+							quote: parsed.quote,
+						};
+					} else if (match[4] || match[7]) {
+						// Plain parenthetical `(p. 13)` or square-bracketed `[page 72-73]`
+						const pageRaw = match[4] ?? match[7]!;
+						const endRaw = match[5] ?? match[8];
+						const fileMatch = match[3] ?? match[6];
+						const page = Number.parseInt(pageRaw, 10);
 						if (!Number.isFinite(page) || page < 1) continue;
-						const fileRaw = match[3]?.replace(/,\s*$/, "").trim();
+						const endParsed = endRaw ? Number.parseInt(endRaw, 10) : undefined;
+						const endPage = endParsed !== undefined && Number.isFinite(endParsed) && endParsed > page ? endParsed : undefined;
+						const fileRaw = fileMatch?.replace(/,\s*$/, "").trim();
 						label = fullMatch.slice(1, -1).trim();
-						meta = { ...(fileRaw ? { file: fileRaw } : {}), page };
+						meta = { ...(fileRaw ? { file: fileRaw } : {}), page, ...(endPage ? { endPage } : {}) };
 					} else {
 						continue;
 					}
@@ -571,6 +644,243 @@ export function installTranscriptObservers(opts: {
 		}
 	};
 
+	// ── Anara-style Citation Hover Preview Card ──────────────────────────────
+	let hoverCardEl: HTMLDivElement | null = null;
+	let hoveredPill: HTMLElement | null = null;
+	let hoverOpenTimer = 0;
+	let hoverCloseTimer = 0;
+	let hoverLoadSeq = 0;
+
+	const hideHoverCard = () => {
+		window.clearTimeout(hoverOpenTimer);
+		window.clearTimeout(hoverCloseTimer);
+		hoverOpenTimer = 0;
+		hoverCloseTimer = 0;
+		hoverLoadSeq++;
+		hoveredPill = null;
+		if (hoverCardEl) {
+			hoverCardEl.remove();
+			hoverCardEl = null;
+		}
+	};
+
+	const scheduleHideHoverCard = () => {
+		window.clearTimeout(hoverOpenTimer);
+		hoverOpenTimer = 0;
+		window.clearTimeout(hoverCloseTimer);
+		hoverCloseTimer = window.setTimeout(hideHoverCard, 160);
+	};
+
+	const positionHoverCard = (card: HTMLDivElement, pill: HTMLElement) => {
+		const rect = pill.getBoundingClientRect();
+		const margin = 12;
+		const cardWidth = Math.min(352, window.innerWidth - margin * 2);
+		card.style.width = `${cardWidth}px`;
+		const cardHeight = card.offsetHeight || 160;
+
+		let left = rect.left + rect.width / 2 - cardWidth / 2;
+		left = Math.max(margin, Math.min(window.innerWidth - margin - cardWidth, left));
+
+		let top = rect.top - cardHeight - 8;
+		if (top < margin) {
+			top = Math.min(window.innerHeight - margin - cardHeight, rect.bottom + 8);
+		}
+		top = Math.max(margin, top);
+
+		card.style.left = `${Math.round(left)}px`;
+		card.style.top = `${Math.round(top)}px`;
+	};
+
+	const renderHoverCardContent = (
+		card: HTMLDivElement,
+		preview: CitationHoverPreview,
+		onOpen: () => void,
+	) => {
+		card.replaceChildren();
+
+		const titleEl = document.createElement("div");
+		titleEl.className = "lhpv-cite-hover-title";
+		titleEl.textContent = preview.title;
+
+		const metaParts: string[] = [];
+		if (preview.author) metaParts.push(preview.author);
+		if (preview.year) metaParts.push(preview.year);
+		if (!preview.titleIsFileName && (preview.multiplePdfs || (!preview.author && !preview.year))) {
+			metaParts.push(preview.fileName);
+		}
+		const pageLabel =
+			preview.endPage && preview.endPage > preview.page
+				? `pp. ${preview.page}–${preview.endPage}`
+				: `p. ${preview.page}`;
+		metaParts.push(pageLabel);
+
+		const metaEl = document.createElement("div");
+		metaEl.className = "lhpv-cite-hover-meta";
+		metaEl.textContent = metaParts.join(" · ");
+
+		card.append(titleEl, metaEl);
+
+		if (preview.paragraphs.length > 0) {
+			const bodyEl = document.createElement("div");
+			bodyEl.className = "lhpv-cite-hover-body";
+			for (const para of preview.paragraphs.slice(0, 2)) {
+				const p = document.createElement("p");
+				p.className = "lhpv-cite-hover-para";
+				p.textContent = para;
+				bodyEl.appendChild(p);
+			}
+			card.appendChild(bodyEl);
+		}
+
+		const footerEl = document.createElement("div");
+		footerEl.className = "lhpv-cite-hover-footer";
+
+		const openBtn = document.createElement("button");
+		openBtn.type = "button";
+		openBtn.className = "lhpv-cite-hover-open";
+		openBtn.textContent = `Open page ${preview.page}`;
+		openBtn.addEventListener("click", (e) => {
+			e.preventDefault();
+			e.stopPropagation();
+			hideHoverCard();
+			onOpen();
+		});
+
+		footerEl.appendChild(openBtn);
+		card.appendChild(footerEl);
+	};
+
+	const resolvePillMeta = (citePill: HTMLElement): PillMeta | null => {
+		const parsedAnchor =
+			citePill instanceof HTMLAnchorElement ? parsePdfCitationHref(citePill.getAttribute("href") ?? "") : null;
+		let meta: PillMeta | null =
+			metaByEl.get(citePill) ??
+			(parsedAnchor
+				? {
+						file: parsedAnchor.file,
+						page: parsedAnchor.page,
+						...(parsedAnchor.endPage ? { endPage: parsedAnchor.endPage } : {}),
+						quote: parsedAnchor.quote,
+					}
+				: null);
+		if (meta && (!meta.quote || meta.quoteInferred)) {
+			const fiberHref = extractStreamdownLinkHref(citePill);
+			const parsed = fiberHref ? parsePdfCitationHref(fiberHref) : null;
+			if (parsed?.quote) {
+				meta = {
+					file: parsed.file ?? meta.file,
+					page: parsed.page,
+					...(parsed.endPage ? { endPage: parsed.endPage } : meta.endPage ? { endPage: meta.endPage } : {}),
+					quote: parsed.quote,
+				};
+				metaByEl.set(citePill, meta);
+			} else if (!meta.quote) {
+				const inferred = extractPrecedingQuote(citePill);
+				if (inferred) {
+					meta = { ...meta, quote: inferred, quoteInferred: true };
+					metaByEl.set(citePill, meta);
+				}
+			}
+		}
+		return meta;
+	};
+
+	const showHoverCardForPill = (pill: HTMLElement) => {
+		const sessionId = opts.getSessionId();
+		if (!sessionId) return;
+		const meta = resolvePillMeta(pill);
+		if (!meta) return;
+
+		hoveredPill = pill;
+		const seq = ++hoverLoadSeq;
+
+		const openAction = () => {
+			opts.onOpenCitation({
+				sessionId,
+				file: meta.file,
+				page: meta.page,
+				quote: meta.quote,
+				...(meta.quoteInferred ? { quoteInferred: true } : {}),
+			});
+		};
+
+		const quick: CitationHoverPreview = opts.getQuickCitationPreview?.({
+			sessionId,
+			file: meta.file,
+			page: meta.page,
+			endPage: meta.endPage,
+			quote: meta.quote,
+		}) ?? {
+			fileName: meta.file ? filePathLabel(meta.file) : "PDF document",
+			title: meta.file ? filePathLabel(meta.file) : "PDF document",
+			titleIsFileName: true,
+			page: meta.page,
+			endPage: meta.endPage,
+			paragraphs: meta.quote ? [meta.quote] : [],
+		};
+
+		if (!hoverCardEl) {
+			hoverCardEl = document.createElement("div");
+			hoverCardEl.className = "lhpv-cite-hover-card";
+			hoverCardEl.setAttribute("role", "tooltip");
+			hoverCardEl.setAttribute("data-testid", "pdf-citation-hover-card");
+			hoverCardEl.addEventListener("mouseenter", () => {
+				window.clearTimeout(hoverCloseTimer);
+				hoverCloseTimer = 0;
+			});
+			hoverCardEl.addEventListener("mouseleave", scheduleHideHoverCard);
+			document.body.appendChild(hoverCardEl);
+		}
+
+		renderHoverCardContent(hoverCardEl, quick, openAction);
+		positionHoverCard(hoverCardEl, pill);
+
+		if (opts.loadCitationPreview) {
+			void opts
+				.loadCitationPreview({
+					sessionId,
+					file: meta.file,
+					page: meta.page,
+					endPage: meta.endPage,
+					quote: meta.quote,
+				})
+				.then((full) => {
+					if (!full || seq !== hoverLoadSeq || hoveredPill !== pill || !hoverCardEl?.isConnected) return;
+					renderHoverCardContent(hoverCardEl, full, openAction);
+					positionHoverCard(hoverCardEl, pill);
+				})
+				.catch(() => {});
+		}
+	};
+
+	const onMouseOver = (event: MouseEvent) => {
+		if (!opts.getQuickCitationPreview && !opts.loadCitationPreview) return;
+		const target = event.target instanceof Element ? event.target : null;
+		const pill = target?.closest<HTMLElement>('[data-testid="pdf-citation-pill"]');
+		if (!pill) return;
+		window.clearTimeout(hoverCloseTimer);
+		hoverCloseTimer = 0;
+		if (hoveredPill === pill && hoverCardEl?.isConnected) return;
+		window.clearTimeout(hoverOpenTimer);
+		hoverOpenTimer = window.setTimeout(() => {
+			hoverOpenTimer = 0;
+			if (pill.isConnected) showHoverCardForPill(pill);
+		}, 140);
+	};
+
+	const onMouseOut = (event: MouseEvent) => {
+		const target = event.target instanceof Element ? event.target : null;
+		const pill = target?.closest<HTMLElement>('[data-testid="pdf-citation-pill"]');
+		if (!pill) return;
+		const related = event.relatedTarget instanceof Element ? event.relatedTarget : null;
+		if (related && (pill.contains(related) || hoverCardEl?.contains(related))) return;
+		scheduleHideHoverCard();
+	};
+
+	const onWindowScroll = () => {
+		if (hoverCardEl) hideHoverCard();
+	};
+
 	const onClick = (event: MouseEvent) => {
 		const target = event.target instanceof Element ? event.target : null;
 		if (!target) return;
@@ -580,26 +890,8 @@ export function installTranscriptObservers(opts: {
 		// 1. Inline `#pdf-cite?...` pill (Streamdown <button data-streamdown="link"> or <a href="#pdf-cite?...">)
 		const citePill = target.closest<HTMLElement>('[data-testid="pdf-citation-pill"], a[href^="#pdf-cite?"]');
 		if (citePill) {
-			const parsedAnchor =
-				citePill instanceof HTMLAnchorElement ? parsePdfCitationHref(citePill.getAttribute("href") ?? "") : null;
-			let meta: { file?: string; page: number; quote?: string; quoteInferred?: boolean } | null =
-				metaByEl.get(citePill) ??
-				(parsedAnchor ? { file: parsedAnchor.file, page: parsedAnchor.page, quote: parsedAnchor.quote } : null);
-			// Re-check Streamdown fiber on click in case quote wasn't resolved during initial scan
-			if (meta && (!meta.quote || meta.quoteInferred)) {
-				const fiberHref = extractStreamdownLinkHref(citePill);
-				const parsed = fiberHref ? parsePdfCitationHref(fiberHref) : null;
-				if (parsed?.quote) {
-					meta = { file: parsed.file ?? meta.file, page: parsed.page, quote: parsed.quote };
-					metaByEl.set(citePill, meta);
-				} else if (!meta.quote) {
-					const inferred = extractPrecedingQuote(citePill);
-					if (inferred) {
-						meta = { ...meta, quote: inferred, quoteInferred: true };
-						metaByEl.set(citePill, meta);
-					}
-				}
-			}
+			hideHoverCard();
+			const meta = resolvePillMeta(citePill);
 			if (meta) {
 				event.preventDefault();
 				event.stopPropagation();
@@ -661,6 +953,10 @@ export function installTranscriptObservers(opts: {
 	};
 
 	const onKeyDown = (event: KeyboardEvent) => {
+		if (event.key === "Escape" && hoverCardEl) {
+			hideHoverCard();
+			return;
+		}
 		if (event.key !== "Enter" && event.key !== " ") return;
 		const target = event.target instanceof HTMLElement ? event.target : null;
 		if (!target || target.dataset.lhpvFileChip !== "1") return;
@@ -685,16 +981,23 @@ export function installTranscriptObservers(opts: {
 	observer.observe(document.body, { childList: true, subtree: true });
 	document.addEventListener("click", onClick, true);
 	document.addEventListener("keydown", onKeyDown, true);
+	document.addEventListener("mouseover", onMouseOver, true);
+	document.addEventListener("mouseout", onMouseOut, true);
+	window.addEventListener("scroll", onWindowScroll, true);
 	scan();
 
 	return {
 		syncActivePills,
 		scanNow: scan,
 		dispose() {
+			hideHoverCard();
 			observer.disconnect();
 			if (rafId) window.cancelAnimationFrame(rafId);
 			document.removeEventListener("click", onClick, true);
 			document.removeEventListener("keydown", onKeyDown, true);
+			document.removeEventListener("mouseover", onMouseOver, true);
+			document.removeEventListener("mouseout", onMouseOut, true);
+			window.removeEventListener("scroll", onWindowScroll, true);
 			// Restore enhanced file chips cleanly
 			for (const chip of document.querySelectorAll<HTMLElement>('[data-lhpv-file-chip="1"]')) {
 				chip.classList.remove("lhpv-pdf-file-chip");
