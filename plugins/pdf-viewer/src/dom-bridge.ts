@@ -624,7 +624,15 @@ export function createNativeSideQuestionBridge(opts: {
 		quoteBannerEl = null;
 	};
 
+	let activeReleaseCleanup: (() => void) | null = null;
+
+	const clearReleaseListener = () => {
+		activeReleaseCleanup?.();
+		activeReleaseCleanup = null;
+	};
+
 	const positionPopover = (popover: HTMLElement, anchorRect?: AnchorRect) => {
+		clearReleaseListener();
 		const panelEl = document.querySelector<HTMLElement>('[data-plugin-side-panel="pdf-viewer"]');
 		const panelRect = panelEl?.getBoundingClientRect();
 		const margin = 8;
@@ -665,16 +673,24 @@ export function createNativeSideQuestionBridge(opts: {
 		popover.setAttribute("data-lhpv-anchored", "true");
 		popover.classList.add("lhpv-side-popover-enhanced");
 
-		// Release our CSS anchor the instant the user drags or resizes the popover natively
+		// Release our CSS anchor on window BUBBLE phase — AFTER React's startDrag/startResize
+		// has already captured getBoundingClientRect() at the PDF-pane position!
 		const release = (e: PointerEvent) => {
 			const target = e.target instanceof Element ? e.target : null;
-			if (!target) return;
+			if (!target || !popover.contains(target)) return;
 			if (target.closest('[data-testid="side-thread-header"]') || target.closest("[data-side-resize]")) {
+				const r = popover.getBoundingClientRect();
+				popover.style.left = `${r.left}px`;
+				popover.style.top = `${r.top}px`;
+				popover.style.bottom = "";
+				popover.style.width = `${r.width}px`;
+				popover.style.height = `${r.height}px`;
 				popover.removeAttribute("data-lhpv-anchored");
-				popover.removeEventListener("pointerdown", release, true);
+				clearReleaseListener();
 			}
 		};
-		popover.addEventListener("pointerdown", release, true);
+		window.addEventListener("pointerdown", release, false);
+		activeReleaseCleanup = () => window.removeEventListener("pointerdown", release, false);
 	};
 
 	const renderBanner = (popover: HTMLElement, quote: PendingSideQuote) => {
@@ -829,6 +845,7 @@ export function createNativeSideQuestionBridge(opts: {
 		dispose() {
 			pending = null;
 			clearBanner();
+			clearReleaseListener();
 			document.documentElement.classList.remove("lhpv-side-opening");
 			window.clearTimeout(openFailSafeTimer);
 			observer.disconnect();
