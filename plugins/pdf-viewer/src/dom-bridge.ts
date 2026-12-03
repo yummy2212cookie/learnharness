@@ -1,0 +1,724 @@
+import { filePathLabel, parsePdfCitationHref } from "./citations.ts";
+
+const PDF_ICON_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>`;
+const MIN_SIDE_PANEL_PCT = 28;
+const MAX_SIDE_PANEL_PCT = 72;
+const CITE_MAP_KEY = "lhpv:zero-hook-cite-map:v1";
+
+export interface AnchorRect {
+	left: number;
+	top: number;
+	right: number;
+	bottom: number;
+}
+
+export interface PdfCitationEntry {
+	path: string;
+	page: number;
+	text: string;
+	label: string;
+}
+
+export interface PendingSideQuote {
+	sessionId: string;
+	path: string;
+	page: number;
+	text: string;
+	anchorRect?: AnchorRect;
+}
+
+export interface DomSidePanelHandle {
+	container: HTMLElement;
+	isConnected(): boolean;
+	dispose(): void;
+}
+
+/** Extract current session ID from LearnHarness pathname (`/chat/<id>`). */
+export function sessionIdFromPathname(pathname: string): string | null {
+	const match = /^\/chat\/([^/?#]+)/.exec(pathname.trim());
+	if (!match) return null;
+	const decoded = decodeURIComponent(match[1]!);
+	return decoded && decoded !== "new" ? decoded : null;
+}
+
+function encodeCitationPart(value: string): string {
+	return encodeURIComponent(value).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function clampPct(value: number): number {
+	return Math.max(MIN_SIDE_PANEL_PCT, Math.min(MAX_SIDE_PANEL_PCT, Math.round(value)));
+}
+
+function loadCiteMap(): Record<string, PdfCitationEntry> {
+	try {
+		const raw = window.localStorage.getItem(CITE_MAP_KEY);
+		if (!raw) return {};
+		const parsed = JSON.parse(raw) as unknown;
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+			? (parsed as Record<string, PdfCitationEntry>)
+			: {};
+	} catch {
+		return {};
+	}
+}
+
+function saveCiteMap(map: Record<string, PdfCitationEntry>): void {
+	try {
+		const keys = Object.keys(map);
+		if (keys.length > 120) {
+			for (const old of keys.slice(0, keys.length - 120)) delete map[old];
+		}
+		window.localStorage.setItem(CITE_MAP_KEY, JSON.stringify(map));
+	} catch {
+		// ignore storage quota failures
+	}
+}
+
+function citeKeyFor(path: string, page: number, text: string): string {
+	const label = filePathLabel(path);
+	return `[${label}, p. ${page}] ${text.replace(/\s+/g, " ").trim()}`;
+}
+
+/**
+ * 1. Non-covering resizable side panel mounted directly into the active session's
+ *    flex row (`[data-session-surface-region].parentElement`) — zero core hooks.
+ */
+export function mountDomSidePanel(opts: {
+	title: string;
+	defaultWidthPercent?: number;
+	onDetached?: () => void;
+}): DomSidePanelHandle | null {
+	const surfaceRegion = document.querySelector<HTMLElement>("[data-session-surface-region]");
+	const hostRow = surfaceRegion?.parentElement;
+	if (!surfaceRegion || !hostRow) return null;
+
+	let widthPct = clampPct(opts.defaultWidthPercent ?? 48);
+	let disposed = false;
+
+	const aside = document.createElement("aside");
+	aside.setAttribute("role", "region");
+	aside.setAttribute("aria-label", opts.title);
+	aside.setAttribute("data-plugin-side-panel", "pdf-viewer");
+	aside.className = "lhpv-dom-side-panel";
+	aside.style.width = `${widthPct}%`;
+
+	const handle = document.createElement("div");
+	handle.setAttribute("role", "separator");
+	handle.setAttribute("aria-orientation", "vertical");
+	handle.setAttribute("aria-label", `Resize ${opts.title}`);
+	handle.setAttribute("data-testid", "plugin-side-panel-resize");
+	handle.className = "lhpv-dom-side-panel-resize";
+
+	const content = document.createElement("div");
+	content.className = "lhpv-dom-side-panel-content";
+
+	aside.append(handle, content);
+	hostRow.insertBefore(aside, surfaceRegion);
+
+	const onPointerDown = (event: PointerEvent) => {
+		event.preventDefault();
+		const bodyRect = hostRow.getBoundingClientRect();
+		if (bodyRect.width <= 0) return;
+		handle.setAttribute("data-dragging", "true");
+		const onMove = (moveEvent: PointerEvent) => {
+			const pct = ((bodyRect.right - moveEvent.clientX) / bodyRect.width) * 100;
+			widthPct = clampPct(pct);
+			aside.style.width = `${widthPct}%`;
+		};
+		const onUp = () => {
+			handle.removeAttribute("data-dragging");
+			window.removeEventListener("pointermove", onMove);
+			window.removeEventListener("pointerup", onUp);
+			window.removeEventListener("pointercancel", onUp);
+		};
+		window.addEventListener("pointermove", onMove);
+		window.addEventListener("pointerup", onUp);
+		window.addEventListener("pointercancel", onUp);
+	};
+	handle.addEventListener("pointerdown", onPointerDown);
+
+	// Detect navigation away / host unmount so panel cleans up cleanly.
+	const observer = new MutationObserver(() => {
+		if (!disposed && !aside.isConnected) {
+			dispose();
+			opts.onDetached?.();
+		}
+	});
+	observer.observe(document.body, { childList: true, subtree: true });
+
+	const dispose = () => {
+		if (disposed) return;
+		disposed = true;
+		observer.disconnect();
+		handle.removeEventListener("pointerdown", onPointerDown);
+		aside.remove();
+	};
+
+	return {
+		container: content,
+		isConnected: () => !disposed && aside.isConnected,
+		dispose,
+	};
+}
+
+export interface SessionCitationMeta {
+	messageId: string;
+	label: string;
+	file?: string;
+	page: number;
+	quote?: string;
+}
+
+/**
+ * 2 & 3. Enhance inline `#pdf-cite?...` links rendered by Streamdown
+ *    (either `<a href="#pdf-cite?...">` or `<button data-streamdown="link">`),
+ *    clickable `.pdf` FilePathChip spans in the transcript, and PDF citation
+ *    chips in the composer & transcript — zero core hooks.
+ */
+export function installTranscriptObservers(opts: {
+	getSessionId: () => string | null;
+	getSessionCitations: (sessionId: string) => readonly SessionCitationMeta[];
+	requestSessionCitations: (sessionId: string) => void;
+	getActiveHighlightKey: () => string;
+	resolveKey: (sessionId: string, file?: string, page?: number, quote?: string) => string;
+	onOpenCitation: (req: { sessionId: string; file?: string; page: number; quote?: string }) => void;
+	onOpenFile: (req: { sessionId: string; path: string; page?: number; quote?: string }) => void;
+}): { syncActivePills: () => void; scanNow: () => void; dispose: () => void } {
+	const citeMap = loadCiteMap();
+	const metaByEl = new WeakMap<HTMLElement, { file?: string; page: number; quote?: string }>();
+	const requestedSessions = new Set<string>();
+
+	const findCiteEntryForText = (text: string): PdfCitationEntry | null => {
+		const cleaned = text.replace(/\s+/g, " ").trim();
+		const fresh = loadCiteMap();
+		Object.assign(citeMap, fresh);
+		if (citeMap[cleaned]) return citeMap[cleaned]!;
+		for (const entry of Object.values(citeMap)) {
+			if (cleaned.includes(entry.text.slice(0, 48)) && cleaned.includes(entry.label)) return entry;
+		}
+		// Fallback parse of `[filename.pdf, p. N] quote`
+		const m = /^\[([^[\]]+\.pdf),\s*p\.\s*(\d+)\]\s*(.+)$/i.exec(cleaned);
+		if (m) {
+			return { path: m[1]!.trim(), page: Number.parseInt(m[2]!, 10) || 1, text: m[3]!.trim(), label: m[1]!.trim() };
+		}
+		return null;
+	};
+
+	const parseLabelFallback = (label: string): { file?: string; page: number } | null => {
+		const withFile = /^([^,\]]+\.pdf)\s*,\s*(?:p\.|pp\.|S\.|page)\s*(\d+)/i.exec(label.trim());
+		if (withFile) return { file: withFile[1]!.trim(), page: Number.parseInt(withFile[2]!, 10) };
+		const bare = /^(?:p\.|pp\.|S\.|page)\s*(\d+)/i.exec(label.trim());
+		if (bare) return { page: Number.parseInt(bare[1]!, 10) };
+		return null;
+	};
+
+	const applyPillPresentation = (
+		el: HTMLElement,
+		rawText: string,
+		meta: { file?: string; page: number; quote?: string },
+		sessionId: string | null,
+	) => {
+		metaByEl.set(el, meta);
+		if (el.dataset.lhpvEnhanced !== "1") {
+			el.dataset.lhpvEnhanced = "1";
+			el.className = "lhpv-cite-pill";
+			el.setAttribute("data-testid", "pdf-citation-pill");
+			if (el.tagName === "A") el.setAttribute("role", "button");
+
+			const icon = document.createElement("span");
+			icon.className = "lhpv-cite-pill-icon";
+			icon.setAttribute("aria-hidden", "true");
+			icon.innerHTML = PDF_ICON_SVG;
+
+			const label = document.createElement("span");
+			label.className = "lhpv-cite-pill-label";
+			label.textContent = rawText || `p. ${meta.page}`;
+
+			el.replaceChildren(icon, label);
+		}
+		if (meta.file) el.setAttribute("data-pdf-file", meta.file);
+		el.setAttribute("data-pdf-page", String(meta.page));
+		if (meta.quote) el.setAttribute("data-pdf-quote", meta.quote);
+		el.title = meta.quote
+			? `${meta.file ? `${filePathLabel(meta.file)}, ` : ""}p. ${meta.page} — “${meta.quote}”`
+			: `${meta.file ? `${filePathLabel(meta.file)}, ` : ""}p. ${meta.page}`;
+
+		const activeKey = opts.getActiveHighlightKey();
+		const myKey = sessionId ? opts.resolveKey(sessionId, meta.file, meta.page, meta.quote) : "";
+		el.setAttribute("data-active", activeKey && activeKey === myKey ? "true" : "false");
+	};
+
+	const enhanceLink = (anchor: HTMLAnchorElement, sessionId: string | null) => {
+		const href = anchor.getAttribute("href") ?? "";
+		const parsed = parsePdfCitationHref(href);
+		if (!parsed) return;
+		applyPillPresentation(
+			anchor,
+			(anchor.textContent ?? "").trim() || `p. ${parsed.page}`,
+			{ file: parsed.file, page: parsed.page, quote: parsed.quote },
+			sessionId,
+		);
+	};
+
+	const enhanceStreamdownButtons = (sessionId: string | null) => {
+		const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('button[data-streamdown="link"]'));
+		if (buttons.length === 0) return;
+		if (sessionId && !requestedSessions.has(sessionId)) {
+			requestedSessions.add(sessionId);
+			opts.requestSessionCitations(sessionId);
+		}
+		const sessionCitations = sessionId ? opts.getSessionCitations(sessionId) : [];
+		const used = new Set<number>();
+		for (const btn of buttons) {
+			const msgEl = btn.closest<HTMLElement>("[data-source-message-id]");
+			const messageId = msgEl?.dataset.sourceMessageId ?? "";
+			const rawLabel = (btn.dataset.lhpvRawLabel ?? btn.textContent ?? "").trim();
+			if (!rawLabel) continue;
+			btn.dataset.lhpvRawLabel = rawLabel;
+
+			// Match exact backend citation first (gives us full `quote` + `file` + `page`)
+			let matchedIdx = -1;
+			for (let i = 0; i < sessionCitations.length; i++) {
+				if (used.has(i)) continue;
+				const c = sessionCitations[i]!;
+				if (c.label === rawLabel && (!messageId || !c.messageId || c.messageId === messageId)) {
+					matchedIdx = i;
+					break;
+				}
+			}
+			if (matchedIdx >= 0) {
+				used.add(matchedIdx);
+				const c = sessionCitations[matchedIdx]!;
+				applyPillPresentation(btn, rawLabel, { file: c.file, page: c.page, quote: c.quote }, sessionId);
+				continue;
+			}
+			// Optimistic label fallback while streaming / before backend fetch completes
+			const fallback = parseLabelFallback(rawLabel);
+			if (fallback) {
+				applyPillPresentation(btn, rawLabel, fallback, sessionId);
+			}
+		}
+	};
+
+	const enhancePdfChip = (chip: HTMLElement) => {
+		if (chip.closest("[contenteditable='true']")) return;
+		const title = chip.getAttribute("title") ?? "";
+		if (!/\.pdf$/i.test(title.trim())) return;
+		if (chip.dataset.lhpvFileChip === "1") return;
+		chip.dataset.lhpvFileChip = "1";
+		chip.classList.add("lhpv-pdf-file-chip");
+		chip.setAttribute("tabindex", "0");
+		chip.setAttribute("aria-label", `Open in PDF Viewer: ${filePathLabel(title)}`);
+	};
+
+	const enhanceComposerPdfCitationChip = (chip: HTMLElement) => {
+		const btn = chip.querySelector<HTMLButtonElement>("button[title]");
+		if (!btn) return;
+		const entry = findCiteEntryForText(btn.title);
+		if (!entry) return;
+		if (chip.dataset.lhpvPdfCite === "1") return;
+		chip.dataset.lhpvPdfCite = "1";
+		const svg = btn.querySelector("svg");
+		if (svg) {
+			svg.style.color = "var(--lh-accent, #60a5fa)";
+		}
+	};
+
+	const scan = () => {
+		const sessionId = opts.getSessionId();
+		const links = document.querySelectorAll<HTMLAnchorElement>('a[href^="#pdf-cite?"]');
+		for (const a of links) enhanceLink(a, sessionId);
+
+		enhanceStreamdownButtons(sessionId);
+
+		const pdfChips = document.querySelectorAll<HTMLElement>('[data-session-find-root] span[role="img"][title]');
+		for (const chip of pdfChips) enhancePdfChip(chip);
+
+		const citeChips = document.querySelectorAll<HTMLElement>('[data-testid="citation-chip"]');
+		for (const chip of citeChips) enhanceComposerPdfCitationChip(chip);
+	};
+
+	const syncActivePills = () => {
+		const sessionId = opts.getSessionId();
+		const activeKey = opts.getActiveHighlightKey();
+		const pills = document.querySelectorAll<HTMLElement>('[data-testid="pdf-citation-pill"]');
+		for (const pill of pills) {
+			const meta = metaByEl.get(pill);
+			if (!meta || !sessionId) {
+				pill.setAttribute("data-active", "false");
+				continue;
+			}
+			const myKey = opts.resolveKey(sessionId, meta.file, meta.page, meta.quote);
+			pill.setAttribute("data-active", activeKey && activeKey === myKey ? "true" : "false");
+		}
+	};
+
+	const onClick = (event: MouseEvent) => {
+		const target = event.target instanceof Element ? event.target : null;
+		if (!target) return;
+		const sessionId = opts.getSessionId();
+		if (!sessionId) return;
+
+		// 1. Inline `#pdf-cite?...` pill (Streamdown <button data-streamdown="link"> or <a href="#pdf-cite?...">)
+		const citePill = target.closest<HTMLElement>('[data-testid="pdf-citation-pill"], a[href^="#pdf-cite?"]');
+		if (citePill) {
+			const meta = metaByEl.get(citePill) ?? (citePill instanceof HTMLAnchorElement ? parsePdfCitationHref(citePill.getAttribute("href") ?? "") : null);
+			if (meta) {
+				event.preventDefault();
+				event.stopPropagation();
+				event.stopImmediatePropagation();
+				opts.onOpenCitation({ sessionId, file: meta.file, page: meta.page, quote: meta.quote });
+				return;
+			}
+		}
+
+		// 2. Attached `.pdf` FilePathChip in transcript
+		const pdfChip = target.closest<HTMLElement>('[data-lhpv-file-chip="1"]');
+		if (pdfChip && !pdfChip.closest("[contenteditable='true']")) {
+			const title = pdfChip.getAttribute("title")?.trim();
+			if (title && /\.pdf$/i.test(title)) {
+				event.preventDefault();
+				event.stopPropagation();
+				opts.onOpenFile({ sessionId, path: title, page: 1 });
+				return;
+			}
+		}
+
+		// 3. Clicking a PDF-originated CitationChip in the composer (not its pencil edit button)
+		const citeChip = target.closest<HTMLElement>('[data-testid="citation-chip"][data-lhpv-pdf-cite="1"]');
+		if (citeChip && citeChip.closest("[contenteditable='true']")) {
+			const clickedBtn = target.closest<HTMLButtonElement>("button");
+			const labelBtn = citeChip.querySelector<HTMLButtonElement>("button[title]");
+			if (clickedBtn && clickedBtn === labelBtn) {
+				const entry = findCiteEntryForText(labelBtn.title);
+				if (entry) {
+					event.preventDefault();
+					event.stopPropagation();
+					opts.onOpenFile({ sessionId, path: entry.path, page: entry.page, quote: entry.text });
+					return;
+				}
+			}
+		}
+
+		// 4. Clicking "Go to source" inside a sent transcript CitationQuoteCard for a PDF citation
+		const quoteCard = target.closest<HTMLElement>('[data-testid="citation-quote-card"]');
+		if (quoteCard) {
+			const btn = target.closest<HTMLButtonElement>("button");
+			if (btn && (btn.textContent ?? "").includes("Go to source")) {
+				const quoteText = quoteCard.querySelector("blockquote")?.textContent ?? "";
+				const entry = findCiteEntryForText(quoteText);
+				if (entry) {
+					event.preventDefault();
+					event.stopPropagation();
+					opts.onOpenFile({ sessionId, path: entry.path, page: entry.page, quote: entry.text });
+					return;
+				}
+			}
+		}
+	};
+
+	const onKeyDown = (event: KeyboardEvent) => {
+		if (event.key !== "Enter" && event.key !== " ") return;
+		const target = event.target instanceof HTMLElement ? event.target : null;
+		if (!target || target.dataset.lhpvFileChip !== "1") return;
+		const sessionId = opts.getSessionId();
+		const title = target.getAttribute("title")?.trim();
+		if (sessionId && title && /\.pdf$/i.test(title)) {
+			event.preventDefault();
+			opts.onOpenFile({ sessionId, path: title, page: 1 });
+		}
+	};
+
+	let rafId = 0;
+	const scheduleScan = () => {
+		if (rafId) return;
+		rafId = window.requestAnimationFrame(() => {
+			rafId = 0;
+			scan();
+		});
+	};
+
+	const observer = new MutationObserver(scheduleScan);
+	observer.observe(document.body, { childList: true, subtree: true });
+	document.addEventListener("click", onClick, true);
+	document.addEventListener("keydown", onKeyDown, true);
+	scan();
+
+	return {
+		syncActivePills,
+		scanNow: scan,
+		dispose() {
+			observer.disconnect();
+			if (rafId) window.cancelAnimationFrame(rafId);
+			document.removeEventListener("click", onClick, true);
+			document.removeEventListener("keydown", onKeyDown, true);
+			// Restore enhanced file chips cleanly
+			for (const chip of document.querySelectorAll<HTMLElement>('[data-lhpv-file-chip="1"]')) {
+				chip.classList.remove("lhpv-pdf-file-chip");
+				delete chip.dataset.lhpvFileChip;
+				chip.removeAttribute("tabindex");
+			}
+		},
+	};
+}
+
+/**
+ * 4. Native `Add to chat` via LearnHarness's live `lh:insert-citation` DOM event
+ *    on `[data-file-path-input]` — drops a real native CitationChip into the composer
+ *    and opens LearnHarness's native comment editor popover!
+ */
+export function insertNativePdfCitation(opts: {
+	sessionId: string;
+	path: string;
+	page: number;
+	text: string;
+}): boolean {
+	const input =
+		document.querySelector<HTMLElement>("[data-file-path-input][data-file-path-default]") ??
+		document.querySelector<HTMLElement>("[data-file-path-input]");
+	if (!input) return false;
+
+	const cleanText = opts.text.replace(/\s+/g, " ").trim();
+	if (!cleanText) return false;
+
+	const label = filePathLabel(opts.path);
+	const fullText = citeKeyFor(opts.path, opts.page, cleanText);
+
+	const map = loadCiteMap();
+	map[fullText] = { path: opts.path, page: opts.page, text: cleanText, label };
+	saveCiteMap(map);
+
+	// Use a deterministic valid messageId (`pdf_p<N>_<hash>`) accepted by main's strict citation codec
+	const hash = Math.abs(
+		Array.from(fullText).reduce((acc, ch) => ((acc << 5) - acc + ch.charCodeAt(0)) | 0, 0),
+	).toString(36);
+	const messageId = `pdf_p${Math.max(1, Math.floor(opts.page))}_${hash}`;
+
+	const fields: Array<[string, string]> = [
+		["text", fullText],
+		["start", "0"],
+		["end", String(fullText.length)],
+		["prefix", ""],
+		["suffix", ""],
+	];
+	const query = fields.map(([k, v]) => `${k}=${encodeCitationPart(v)}`).join("&");
+	const link = `[Tutor quote](lh-citation://v1/${encodeCitationPart(opts.sessionId)}/${encodeCitationPart(messageId)}?${query})`;
+
+	const beforeCount = input.querySelectorAll('[data-testid="citation-chip"]').length;
+	input.dispatchEvent(new CustomEvent("lh:insert-citation", { detail: { link } }));
+
+	// Open LearnHarness's native comment editor popover once React commits the newly inserted chip portal
+	let tries = 0;
+	const openCommentPopover = () => {
+		const chips = Array.from(input.querySelectorAll<HTMLElement>('[data-testid="citation-chip"]'));
+		const fresh = chips.length > beforeCount
+			? chips[chips.length - 1]
+			: chips.find((c) => c.querySelector(`button[title="${CSS.escape(fullText)}"]`));
+		const editBtn = fresh?.querySelector<HTMLButtonElement>('button[aria-label*="comment"]');
+		if (editBtn) {
+			editBtn.click();
+		} else if (++tries < 8) {
+			window.requestAnimationFrame(openCommentPopover);
+		}
+	};
+	window.requestAnimationFrame(openCommentPopover);
+
+	return true;
+}
+
+/**
+ * 5. Native `Ask` via LearnHarness's live SideThreadPopover + optional `quotes`
+ *    support in `POST /api/chats/:id/side-chats` (zero server changes!).
+ */
+export function createNativeSideQuestionBridge(opts: {
+	onJumpToPdf: (req: { sessionId: string; path: string; page: number; quote: string }) => void;
+}) {
+	let pending: PendingSideQuote | null = null;
+	let quoteBannerEl: HTMLElement | null = null;
+	const origFetch = window.fetch.bind(window);
+
+	const clearBanner = () => {
+		quoteBannerEl?.remove();
+		quoteBannerEl = null;
+	};
+
+	const positionPopover = (popover: HTMLElement, anchorRect?: AnchorRect) => {
+		const width = Math.min(416, Math.max(260, window.innerWidth - 16));
+		const margin = 8;
+		const topSafe = 68;
+		let left: number;
+		let top: number;
+		let maxHeight: number;
+
+		if (anchorRect) {
+			left = Math.max(margin, Math.min(window.innerWidth - width - margin, anchorRect.right - width));
+			const belowRoom = window.innerHeight - anchorRect.bottom - margin - 8;
+			const aboveRoom = anchorRect.top - topSafe - 8;
+			if (belowRoom >= 230 || belowRoom >= aboveRoom) {
+				top = Math.max(topSafe, anchorRect.bottom + 8);
+				maxHeight = Math.max(180, Math.min(window.innerHeight * 0.6, window.innerHeight - top - margin));
+			} else {
+				maxHeight = Math.max(180, Math.min(window.innerHeight * 0.6, aboveRoom));
+				top = Math.max(topSafe, anchorRect.top - 8 - Math.min(280, maxHeight));
+			}
+		} else {
+			left = Math.max(margin, window.innerWidth - width - 16);
+			top = topSafe;
+			maxHeight = Math.max(220, Math.min(window.innerHeight * 0.6, window.innerHeight - top - margin));
+		}
+
+		popover.style.setProperty("--lhpv-pop-left", `${Math.round(left)}px`);
+		popover.style.setProperty("--lhpv-pop-top", `${Math.round(top)}px`);
+		popover.style.setProperty("--lhpv-pop-width", `${Math.round(width)}px`);
+		popover.style.setProperty("--lhpv-pop-max-h", `${Math.round(maxHeight)}px`);
+		popover.setAttribute("data-lhpv-anchored", "true");
+		popover.classList.add("lhpv-side-popover-enhanced");
+
+		// Release our CSS anchor the instant the user drags or resizes the popover natively
+		const release = (e: PointerEvent) => {
+			const target = e.target instanceof Element ? e.target : null;
+			if (!target) return;
+			if (target.closest('[data-testid="side-thread-header"]') || target.closest("[data-side-resize]")) {
+				popover.removeAttribute("data-lhpv-anchored");
+				popover.removeEventListener("pointerdown", release, true);
+			}
+		};
+		popover.addEventListener("pointerdown", release, true);
+	};
+
+	const renderBanner = (popover: HTMLElement, quote: PendingSideQuote) => {
+		clearBanner();
+		const composerSurface = popover.querySelector<HTMLElement>('[data-testid="side-composer-surface"]');
+		const composerRow = composerSurface?.parentElement;
+		const footerCol = composerRow?.parentElement;
+		if (!footerCol || !composerRow) return;
+
+		const block = document.createElement("div");
+		block.className = "lhpv-side-quote-block";
+		block.setAttribute("data-testid", "side-passage-link");
+		block.setAttribute("data-lhpv-side-quote", "true");
+
+		const mainBtn = document.createElement("button");
+		mainBtn.type = "button";
+		mainBtn.className = "lhpv-side-quote-btn";
+		mainBtn.title = `Show in ${filePathLabel(quote.path)}, p. ${quote.page}`;
+
+		const header = document.createElement("span");
+		header.className = "lhpv-side-quote-source";
+		const icon = document.createElement("span");
+		icon.className = "lhpv-cite-pill-icon";
+		icon.setAttribute("aria-hidden", "true");
+		icon.innerHTML = PDF_ICON_SVG;
+		const label = document.createElement("span");
+		label.textContent = `${filePathLabel(quote.path)}, p. ${quote.page}`;
+		header.append(icon, label);
+
+		const bq = document.createElement("blockquote");
+		bq.className = "lhpv-side-quote-text";
+		bq.textContent = quote.text;
+
+		mainBtn.append(header, bq);
+		mainBtn.addEventListener("click", () => {
+			opts.onJumpToPdf({
+				sessionId: quote.sessionId,
+				path: quote.path,
+				page: quote.page,
+				quote: quote.text,
+			});
+		});
+
+		const dismissBtn = document.createElement("button");
+		dismissBtn.type = "button";
+		dismissBtn.className = "lhpv-side-quote-dismiss";
+		dismissBtn.setAttribute("aria-label", "Remove quoted passage");
+		dismissBtn.textContent = "×";
+		dismissBtn.addEventListener("click", () => {
+			pending = null;
+			clearBanner();
+		});
+
+		block.append(mainBtn, dismissBtn);
+		footerCol.insertBefore(block, composerRow);
+		quoteBannerEl = block;
+	};
+
+	// Pass-through fetch wrapper: appends `quotes` ONLY for user-submitted side-chat asks while a PDF passage is staged.
+	const patchedFetch: typeof window.fetch = async (input, init) => {
+		const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+		const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+		if (pending && method === "POST") {
+			const match = /\/api\/chats\/([^/]+)\/side-chats(?:\?|$)/.exec(url);
+			if (match && decodeURIComponent(match[1]!) === pending.sessionId && typeof init?.body === "string") {
+				try {
+					const parsed = JSON.parse(init.body) as Record<string, unknown>;
+					if (!parsed.retry && (!Array.isArray(parsed.quotes) || parsed.quotes.length === 0)) {
+						const staged = pending;
+						parsed.quotes = [citeKeyFor(staged.path, staged.page, staged.text)];
+						delete parsed.quoteCitations;
+						const nextInit: RequestInit = { ...init, body: JSON.stringify(parsed) };
+						const response = await origFetch(input, nextInit);
+						if (response.ok && pending === staged) {
+							pending = null;
+							clearBanner();
+						}
+						return response;
+					}
+				} catch {
+					// fall through to original fetch
+				}
+			}
+		}
+		return origFetch(input, init);
+	};
+	window.fetch = patchedFetch;
+
+	// If the user closes SideThreadPopover manually, clear staged quote cleanly
+	const observer = new MutationObserver(() => {
+		if (!pending) return;
+		const popover = document.querySelector<HTMLElement>('[data-testid="side-thread-popover"]');
+		if (!popover) {
+			pending = null;
+			clearBanner();
+		} else if (!quoteBannerEl?.isConnected) {
+			renderBanner(popover, pending);
+		}
+	});
+	observer.observe(document.body, { childList: true, subtree: true });
+
+	return {
+		open(quote: PendingSideQuote): boolean {
+			const existingPopover = document.querySelector<HTMLElement>('[data-testid="side-thread-popover"]');
+			if (!existingPopover) {
+				const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="side-conversation-button"]'));
+				const trigger = buttons[buttons.length - 1];
+				if (!trigger) return false;
+				trigger.click();
+			}
+			pending = quote;
+			// Wait for React to commit SideThreadPopover, then position & inject the passage block
+			let tries = 0;
+			const attach = () => {
+				const popover = document.querySelector<HTMLElement>('[data-testid="side-thread-popover"]');
+				if (!popover) {
+					if (++tries < 15) window.requestAnimationFrame(attach);
+					return;
+				}
+				if (pending !== quote) return;
+				positionPopover(popover, quote.anchorRect);
+				renderBanner(popover, quote);
+				const textarea = popover.querySelector<HTMLTextAreaElement>('[data-testid="side-thread-input"]');
+				textarea?.focus({ preventScroll: true });
+			};
+			window.requestAnimationFrame(attach);
+			return true;
+		},
+		dispose() {
+			pending = null;
+			clearBanner();
+			observer.disconnect();
+			if (window.fetch === patchedFetch) {
+				window.fetch = origFetch;
+			}
+		},
+	};
+}
