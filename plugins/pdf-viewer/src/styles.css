@@ -728,6 +728,12 @@ a.lhpv-cite-pill:hover {
 	color: var(--lh-accent, #60a5fa);
 }
 
+/* Hide SideThreadPopover for the single mount tick before we position it over the PDF passage */
+html.lhpv-side-opening [data-testid="side-thread-popover"]:not([data-lhpv-anchored="true"]) {
+	opacity: 0 !important;
+	pointer-events: none !important;
+}
+
 /* Native SideThreadPopover readability & selection anchoring over bright PDF pages */
 [data-testid="side-thread-popover"].lhpv-side-popover-enhanced {
 	background-color: color-mix(in oklab, var(--popover) 95%, transparent) !important;

@@ -91,6 +91,10 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 
 	const transcriptObservers = installTranscriptObservers({
 		getSessionId: currentSessionId,
+		hasSessionPdfs: (sid) =>
+			(knownPdfsBySession.get(sid)?.length ?? 0) > 0 ||
+			panels.has(sid) ||
+			document.querySelector('[data-lhpv-file-chip="1"]') !== null,
 		getSessionCitations: (sid) => citationsBySession.get(sid) ?? [],
 		requestSessionCitations: refreshSessionCitations,
 		getActiveHighlightKey: () => activeHighlightKey,

@@ -177,6 +177,7 @@ export interface SessionCitationMeta {
  */
 export function installTranscriptObservers(opts: {
 	getSessionId: () => string | null;
+	hasSessionPdfs: (sessionId: string) => boolean;
 	getSessionCitations: (sessionId: string) => readonly SessionCitationMeta[];
 	requestSessionCitations: (sessionId: string) => void;
 	getActiveHighlightKey: () => string;
@@ -324,12 +325,93 @@ export function installTranscriptObservers(opts: {
 		}
 	};
 
+	const upgradePlainTextCitations = (sessionId: string | null) => {
+		if (!sessionId || !opts.hasSessionPdfs(sessionId)) return;
+		// Avoid mutating text nodes while the assistant is actively streaming a response
+		if (document.querySelector('[data-testid="stop-button"], [aria-label="Stop generating"]')) return;
+
+		const containers = document.querySelectorAll<HTMLElement>(".lh-source-passage p, .lh-source-passage li");
+		// Match either raw unescaped `[label](#pdf-cite?...)` OR parenthetical `(p. 13)` / `(S. 13)` / `(file.pdf, p. 13)`
+		const combinedRe =
+			/\[([^\]]+)\]\((#pdf-cite\?[^)\r\n]+)\)|\(([^()\r\n]*?\.pdf\s*,\s*)?(?:pp?\.|pages?|S\.|Seiten?)\s*(\d{1,5})(?:\s*[–-]\s*\d{1,5})?\)/gi;
+
+		for (const container of containers) {
+			if (container.dataset.lhpvTextScanned === container.textContent) continue;
+			const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+			const textNodes: Text[] = [];
+			for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+				const parent = n.parentElement;
+				if (!parent) continue;
+				if (parent.closest("code, pre, .katex, a, button, [data-testid='pdf-citation-pill']")) continue;
+				if (n.nodeValue && (n.nodeValue.includes("#pdf-cite?") || /\((?:[^()]*\.pdf\s*,\s*)?(?:pp?\.|pages?|S\.|Seiten?)\s*\d/i.test(n.nodeValue))) {
+					textNodes.push(n as Text);
+				}
+			}
+
+			for (const textNode of textNodes) {
+				const raw = textNode.nodeValue ?? "";
+				combinedRe.lastIndex = 0;
+				let lastIndex = 0;
+				let match: RegExpExecArray | null;
+				const frag = document.createDocumentFragment();
+				let replaced = false;
+
+				while ((match = combinedRe.exec(raw)) !== null) {
+					const fullMatch = match[0];
+					const start = match.index;
+					let label: string;
+					let meta: { file?: string; page: number; quote?: string } | null = null;
+
+					if (match[1] && match[2]) {
+						// Unescaped raw markdown `#pdf-cite?...` link
+						const rawHref = match[2].trim();
+						const qIdx = rawHref.indexOf("?");
+						const parsed = parsePdfCitationHref(
+							qIdx >= 0 ? `#pdf-cite?${rawHref.slice(qIdx + 1).replace(/\s+/g, "+")}` : rawHref,
+						);
+						if (!parsed) continue;
+						label = match[1].trim();
+						meta = { file: parsed.file, page: parsed.page, quote: parsed.quote };
+					} else if (match[4]) {
+						// Plain parenthetical `(p. 13)` / `(S. 13)` / `(Skript.pdf, p. 13)`
+						const page = Number.parseInt(match[4], 10);
+						if (!Number.isFinite(page) || page < 1) continue;
+						const fileRaw = match[3]?.replace(/,\s*$/, "").trim();
+						label = fullMatch.slice(1, -1).trim();
+						meta = { ...(fileRaw ? { file: fileRaw } : {}), page };
+					} else {
+						continue;
+					}
+
+					if (start > lastIndex) {
+						frag.appendChild(document.createTextNode(raw.slice(lastIndex, start)));
+					}
+					const btn = document.createElement("button");
+					btn.type = "button";
+					applyPillPresentation(btn, label, meta, sessionId);
+					frag.appendChild(btn);
+					lastIndex = start + fullMatch.length;
+					replaced = true;
+				}
+
+				if (replaced) {
+					if (lastIndex < raw.length) {
+						frag.appendChild(document.createTextNode(raw.slice(lastIndex)));
+					}
+					textNode.replaceWith(frag);
+				}
+			}
+			container.dataset.lhpvTextScanned = container.textContent ?? "";
+		}
+	};
+
 	const scan = () => {
 		const sessionId = opts.getSessionId();
 		const links = document.querySelectorAll<HTMLAnchorElement>('a[href^="#pdf-cite?"]');
 		for (const a of links) enhanceLink(a, sessionId);
 
 		enhanceStreamdownButtons(sessionId);
+		upgradePlainTextCitations(sessionId);
 
 		const pdfChips = document.querySelectorAll<HTMLElement>('[data-session-find-root] span[role="img"][title]');
 		for (const chip of pdfChips) enhancePdfChip(chip);
@@ -543,15 +625,24 @@ export function createNativeSideQuestionBridge(opts: {
 	};
 
 	const positionPopover = (popover: HTMLElement, anchorRect?: AnchorRect) => {
-		const width = Math.min(416, Math.max(260, window.innerWidth - 16));
+		const panelEl = document.querySelector<HTMLElement>('[data-plugin-side-panel="pdf-viewer"]');
+		const panelRect = panelEl?.getBoundingClientRect();
 		const margin = 8;
 		const topSafe = 68;
+
+		// Prefer staying cleanly inside the PDF pane (never jumping leftward over the agent chat!)
+		const minLeft = panelRect && panelRect.width >= 320 ? panelRect.left + margin : margin;
+		const maxRight = panelRect && panelRect.width >= 320 ? panelRect.right - margin : window.innerWidth - margin;
+		const availableWidth = Math.max(260, maxRight - minLeft);
+		const width = Math.min(416, availableWidth);
+
 		let left: number;
 		let top: number;
 		let maxHeight: number;
 
 		if (anchorRect) {
-			left = Math.max(margin, Math.min(window.innerWidth - width - margin, anchorRect.right - width));
+			const selectionCenter = (anchorRect.left + anchorRect.right) / 2;
+			left = Math.max(minLeft, Math.min(maxRight - width, selectionCenter - width / 2));
 			const belowRoom = window.innerHeight - anchorRect.bottom - margin - 8;
 			const aboveRoom = anchorRect.top - topSafe - 8;
 			if (belowRoom >= 230 || belowRoom >= aboveRoom) {
@@ -562,7 +653,7 @@ export function createNativeSideQuestionBridge(opts: {
 				top = Math.max(topSafe, anchorRect.top - 8 - Math.min(280, maxHeight));
 			}
 		} else {
-			left = Math.max(margin, window.innerWidth - width - 16);
+			left = Math.max(minLeft, maxRight - width);
 			top = topSafe;
 			maxHeight = Math.max(220, Math.min(window.innerHeight * 0.6, window.innerHeight - top - margin));
 		}
@@ -672,13 +763,33 @@ export function createNativeSideQuestionBridge(opts: {
 	};
 	window.fetch = patchedFetch;
 
-	// If the user closes SideThreadPopover manually, clear staged quote cleanly
+	let openFailSafeTimer = 0;
+
+	const finishOpening = (popover: HTMLElement, quote: PendingSideQuote) => {
+		positionPopover(popover, quote.anchorRect);
+		renderBanner(popover, quote);
+		document.documentElement.classList.remove("lhpv-side-opening");
+		if (openFailSafeTimer) {
+			window.clearTimeout(openFailSafeTimer);
+			openFailSafeTimer = 0;
+		}
+		const textarea = popover.querySelector<HTMLTextAreaElement>('[data-testid="side-thread-input"]');
+		textarea?.focus({ preventScroll: true });
+	};
+
+	// Immediately anchor & show SideThreadPopover on the exact mutation tick React mounts it (zero flash/jump!)
 	const observer = new MutationObserver(() => {
 		if (!pending) return;
 		const popover = document.querySelector<HTMLElement>('[data-testid="side-thread-popover"]');
 		if (!popover) {
-			pending = null;
-			clearBanner();
+			if (!document.documentElement.classList.contains("lhpv-side-opening")) {
+				pending = null;
+				clearBanner();
+			}
+			return;
+		}
+		if (document.documentElement.classList.contains("lhpv-side-opening") || popover.getAttribute("data-lhpv-anchored") !== "true") {
+			finishOpening(popover, pending);
 		} else if (!quoteBannerEl?.isConnected) {
 			renderBanner(popover, pending);
 		}
@@ -688,33 +799,38 @@ export function createNativeSideQuestionBridge(opts: {
 	return {
 		open(quote: PendingSideQuote): boolean {
 			const existingPopover = document.querySelector<HTMLElement>('[data-testid="side-thread-popover"]');
-			if (!existingPopover) {
-				const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="side-conversation-button"]'));
-				const trigger = buttons[buttons.length - 1];
-				if (!trigger) return false;
-				trigger.click();
-			}
 			pending = quote;
-			// Wait for React to commit SideThreadPopover, then position & inject the passage block
-			let tries = 0;
-			const attach = () => {
+			if (existingPopover) {
+				finishOpening(existingPopover, quote);
+				return true;
+			}
+			const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="side-conversation-button"]'));
+			const trigger = buttons[buttons.length - 1];
+			if (!trigger) {
+				pending = null;
+				return false;
+			}
+			// Suppress any 1-frame flash at the chat's '?' button while React commits SideThreadPopover
+			document.documentElement.classList.add("lhpv-side-opening");
+			window.clearTimeout(openFailSafeTimer);
+			openFailSafeTimer = window.setTimeout(() => {
+				document.documentElement.classList.remove("lhpv-side-opening");
+			}, 400);
+			trigger.click();
+			// Fallback check on next frame in case the popover was already in DOM
+			window.requestAnimationFrame(() => {
 				const popover = document.querySelector<HTMLElement>('[data-testid="side-thread-popover"]');
-				if (!popover) {
-					if (++tries < 15) window.requestAnimationFrame(attach);
-					return;
+				if (popover && pending === quote) {
+					finishOpening(popover, quote);
 				}
-				if (pending !== quote) return;
-				positionPopover(popover, quote.anchorRect);
-				renderBanner(popover, quote);
-				const textarea = popover.querySelector<HTMLTextAreaElement>('[data-testid="side-thread-input"]');
-				textarea?.focus({ preventScroll: true });
-			};
-			window.requestAnimationFrame(attach);
+			});
 			return true;
 		},
 		dispose() {
 			pending = null;
 			clearBanner();
+			document.documentElement.classList.remove("lhpv-side-opening");
+			window.clearTimeout(openFailSafeTimer);
 			observer.disconnect();
 			if (window.fetch === patchedFetch) {
 				window.fetch = origFetch;

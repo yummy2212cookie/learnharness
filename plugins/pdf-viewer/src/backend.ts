@@ -18,11 +18,14 @@ export const DEFAULT_SETTINGS: PdfViewerSettings = {
 };
 
 export const PDF_CITATION_INSTRUCTIONS = [
-	"## PDF Viewer citations",
-	"When the learner attaches or references a PDF, ground your questions, explanations, and feedback in that document by default (inspect it via the `pdf` tool first).",
-	"Whenever you reference a claim, definition, figure, or passage from a PDF — in any language (English, German, etc.) — emit a clickable inline markdown citation link instead of plain text like `(p. 13)` or `(S. 13)`:",
-	"- Format: `[filename.pdf, p. 13](#pdf-cite?file=filename.pdf&page=13&quote=short+verbatim+phrase)` (the visible label may match the conversation language, e.g. `[S. 13](#pdf-cite?file=Skript.pdf&page=13&quote=...)`).",
-	"- ALWAYS URL-encode spaces (with `+` or `%20`) and special characters (`:`, `(`, `)`) inside the `#pdf-cite?...` query string so Markdown parses the link cleanly. Copy `quote` verbatim as a contiguous 4–12 word substring from the PDF brief for that page so clicking the pill opens the side-by-side PDF viewer and highlights the passage. Never paraphrase or stitch words from different sentences into `quote`; if citing a diagram, equation, or whole section without an exact verbatim snippet, omit `&quote=...` and link just `#pdf-cite?file=filename.pdf&page=13`.",
+	"## Mandatory PDF Grounding & Clickable Citations",
+	"Whenever the current session contains an attached or referenced PDF, treat that document as the primary source of truth for teaching, probing, explanations, examples, and practice feedback—even when the learner does not explicitly ask you to cite pages.",
+	"1. Inspect the PDF first using the `pdf` tool so your explanations and questions match the document's exact terminology, notation, and page numbers.",
+	"2. Every time you explain a concept, define a term, reference a figure/table/formula/example, pose a question about the material, or mention a page from the PDF (in any language—English, German, etc.), you MUST include a clickable inline markdown citation link:",
+	"   - Format: `[filename.pdf, p. 13](#pdf-cite?file=filename.pdf&page=13&quote=short+verbatim+phrase)` (or localized visible label like `[S. 13](#pdf-cite?file=Skript.pdf&page=13&quote=...)`).",
+	"   - Good: `The encoder consists of six identical layers [attention-is-all-you-need.pdf, p. 3](#pdf-cite?file=attention-is-all-you-need.pdf&page=3&quote=The+encoder+is+composed+of+a+stack+of+N+%3D+6+identical+layers).`",
+	"   - Bad: `As described on page 3...` or `(p. 3)` or `(S. 13)` as plain unlinked text. Never write bare page numbers when referring to an attached PDF—always link them with `#pdf-cite?...`.",
+	"3. ALWAYS URL-encode spaces (`+` or `%20`) and special characters (`:`, `(`, `)`) inside `#pdf-cite?...` so Markdown parses the link cleanly. Copy `quote` verbatim as a contiguous 4–12 word substring from that page so clicking the pill highlights the exact passage. If citing a diagram, equation, or whole section without an exact verbatim snippet, omit `&quote=...` and link `#pdf-cite?file=filename.pdf&page=13`.",
 ].join("\n");
 
 function parseSettings(raw: unknown): PdfViewerSettings {
