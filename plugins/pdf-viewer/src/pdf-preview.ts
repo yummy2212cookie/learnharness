@@ -82,7 +82,13 @@ function cleanMetadataAuthor(raw: unknown): string | undefined {
 	if (typeof raw !== "string") return undefined;
 	const cleaned = raw.replace(/\s+/g, " ").trim();
 	if (cleaned.length < 2) return undefined;
-	if (/^(?:unknown|user|admin|author|owner|default)$/i.test(cleaned)) return undefined;
+	if (
+		/^(?:unknown|user|admin|author|owner|default|apache\s+poi|libreoffice|openoffice|microsoft(?:\s+office|\s+word|\s+powerpoint)?|latex|pdftex|xetex|luatex|ghostscript|chromium|skia|wkhtmltopdf|quartz|macos|acrobat)$/i.test(
+			cleaned,
+		)
+	) {
+		return undefined;
+	}
 	// Keep author line concise for hover cards
 	if (cleaned.length > 52) {
 		const parts = cleaned.split(/\s*[;,]\s*|\s+and\s+/i).filter(Boolean);

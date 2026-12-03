@@ -676,7 +676,14 @@ function CitationHighlightController({
 		}
 
 		const abort = new AbortController();
+		const retryTimers: number[] = [];
 		let settleRaf = 0;
+		let userScrolled = false;
+		const markUserScroll = () => {
+			userScrolled = true;
+		};
+		window.addEventListener("wheel", markUserScroll, { passive: true, capture: true });
+		window.addEventListener("pointerdown", markUserScroll, { passive: true, capture: true });
 		cbRef.current.onStatusChange({ kind: "searching", page: clampedPage });
 
 		const tryMatchOnPage = async (pageNum: number) => {
@@ -689,6 +696,32 @@ function CitationHighlightController({
 			if (abort.signal.aborted) return null;
 			const match = findTextMatchOnPage(rawText, query, { lineBreakOffsets });
 			return { pageNum, pageProxy, rawText, match };
+		};
+
+		const ensureCenteredOnMatch = (pageNum: number, rects: HighlightRect[]) => {
+			const attempt = (behavior: "smooth" | "auto") => {
+				if (abort.signal.aborted || userScrolled) return;
+				const ok = cbRef.current.scrollToHighlightRects(rects, "pixels", "center", 0, behavior);
+				if (!ok) {
+					cbRef.current.jumpToPage(pageNum, { align: "center", behavior });
+				}
+			};
+			attempt("smooth");
+			// On cold PDF mount, Lector's virtualizer / zoom-fit-width may still be measuring pages on frame 0.
+			// Retry cleanly until the target page is actually mounted & visible (aborted immediately on user scroll).
+			settleRaf = window.requestAnimationFrame(() => attempt("auto"));
+			for (const delay of [120, 280, 520]) {
+				const id = window.setTimeout(() => {
+					if (abort.signal.aborted || userScrolled) return;
+					const pageEl = document.querySelector<HTMLElement>(`[data-lhpv-pages] [data-page-number="${pageNum}"]`);
+					const hlEl = document.querySelector<HTMLElement>(".lh-pdf-highlight");
+					if (!pageEl || !hlEl) {
+						cbRef.current.jumpToPage(pageNum, { align: "center", behavior: "auto" });
+						cbRef.current.scrollToHighlightRects(rects, "pixels", "center", 0, "auto");
+					}
+				}, delay);
+				retryTimers.push(id);
+			}
 		};
 
 		void (async () => {
@@ -745,15 +778,9 @@ function CitationHighlightController({
 				if (rects.length > 0) {
 					lastHandledRef.current = highlightRequestId;
 					cbRef.current.setHighlight(rects);
-					cbRef.current.jumpToHighlightRects(rects, "pixels", "center");
 					cbRef.current.onStatusChange({ kind: "matched", page: found.pageNum, rects });
 					cbRef.current.onPulse();
-					// Re-center once after layout/virtualizer settles (important on initial panel open)
-					settleRaf = window.requestAnimationFrame(() => {
-						if (!abort.signal.aborted) {
-							cbRef.current.scrollToHighlightRects(rects, "pixels", "center");
-						}
-					});
+					ensureCenteredOnMatch(found.pageNum, rects);
 				} else {
 					lastHandledRef.current = highlightRequestId;
 					cbRef.current.setHighlight([]);
@@ -772,6 +799,9 @@ function CitationHighlightController({
 		return () => {
 			abort.abort();
 			if (settleRaf) window.cancelAnimationFrame(settleRaf);
+			for (const id of retryTimers) window.clearTimeout(id);
+			window.removeEventListener("wheel", markUserScroll, true);
+			window.removeEventListener("pointerdown", markUserScroll, true);
 		};
 	}, [virtualizer, totalPages, targetPage, highlightText, highlightInferred, highlightRequestId]);
 

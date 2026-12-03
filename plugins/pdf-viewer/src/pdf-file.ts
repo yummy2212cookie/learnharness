@@ -240,7 +240,14 @@ function cleanPdfTitle(raw: string | undefined): string | undefined {
 function formatShortAuthor(raw: string | undefined): string | undefined {
 	if (!raw) return undefined;
 	const cleaned = raw.replace(/\s+/g, " ").trim();
-	if (cleaned.length < 2 || /^(?:unknown|user|admin|author|owner|default)$/i.test(cleaned)) return undefined;
+	if (
+		cleaned.length < 2 ||
+		/^(?:unknown|user|admin|author|owner|default|apache\s+poi|libreoffice|openoffice|microsoft(?:\s+office|\s+word|\s+powerpoint)?|latex|pdftex|xetex|luatex|ghostscript|chromium|skia|wkhtmltopdf|quartz|macos|acrobat)$/i.test(
+			cleaned,
+		)
+	) {
+		return undefined;
+	}
 	const firstAuthor = cleaned.split(/\s*[;,]\s*|\s+and\s+|\s*&\s*/i)[0]?.trim() ?? cleaned;
 	const words = firstAuthor.split(/\s+/).filter(Boolean);
 	const short = words.length > 1 ? words[words.length - 1]! : firstAuthor;
