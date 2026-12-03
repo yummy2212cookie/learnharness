@@ -1319,3 +1319,455 @@ export function createNativeSideQuestionBridge(opts: {
 		},
 	};
 }
+
+export interface MentionablePdfItem {
+	path: string;
+	label: string;
+	title?: string;
+	author?: string;
+	year?: string;
+	source: "session" | "recent" | "folder";
+}
+
+interface ActiveMention {
+	kind: "path-input" | "textarea";
+	editor: HTMLElement;
+	query: string;
+	startOffset: number;
+	endOffset: number;
+	textNode?: Text;
+	anchorRect: DOMRect;
+	followedByWhitespace: boolean;
+}
+
+function normalizeSearchText(s: string): string {
+	return s
+		.normalize("NFD")
+		.replace(/[\u0300-\u036f]/g, "")
+		.toLowerCase();
+}
+
+function scoreMentionCandidate(item: MentionablePdfItem, query: string): number {
+	const q = normalizeSearchText(query.trim());
+	const sourceBonus = item.source === "session" ? 40 : item.source === "recent" ? 15 : 0;
+	if (!q) return 100 + sourceBonus;
+
+	const title = normalizeSearchText(item.title ?? "");
+	const stem = normalizeSearchText(item.label.replace(/\.pdf$/i, ""));
+	const label = normalizeSearchText(item.label);
+	const author = normalizeSearchText(item.author ?? "");
+	const year = normalizeSearchText(item.year ?? "");
+
+	let matchScore = 0;
+	if (title.startsWith(q) || stem.startsWith(q)) {
+		matchScore = 100;
+	} else if (
+		title.includes(` ${q}`) ||
+		title.includes(`-${q}`) ||
+		stem.includes(` ${q}`) ||
+		stem.includes(`-${q}`) ||
+		stem.includes(`_${q}`)
+	) {
+		matchScore = 82;
+	} else if (title.includes(q) || label.includes(q)) {
+		matchScore = 64;
+	} else if (author.startsWith(q)) {
+		matchScore = 58;
+	} else if (author.includes(q) || year.includes(q)) {
+		matchScore = 44;
+	} else {
+		return -1;
+	}
+	return matchScore + sourceBonus;
+}
+
+/**
+ * 6. `@pdfname` inline autocomplete popup for LearnHarness composers (`[data-file-path-input]`)
+ *    and Side Question inputs (`[data-testid="side-thread-input"]`), inserting native
+ *    LearnHarness FilePathChips via `lh:insert-file-paths` — zero core hooks.
+ */
+export function installPdfMentionAutocomplete(opts: {
+	getSessionId: () => string | null;
+	getMentionablePdfs: (sessionId: string | null) => Promise<readonly MentionablePdfItem[]>;
+	getCachedMentionablePdfs: (sessionId: string | null) => readonly MentionablePdfItem[];
+}): { invalidate: () => void; dispose: () => void } {
+	let menuEl: HTMLDivElement | null = null;
+	let activeMention: ActiveMention | null = null;
+	let filteredItems: MentionablePdfItem[] = [];
+	let activeIndex = 0;
+	let dismissedKey: string | null = null;
+	let loadSeq = 0;
+	let lastFetchAt = 0;
+	let lastFetchSessionId: string | null | undefined = undefined;
+
+	const closeMenu = () => {
+		activeMention = null;
+		filteredItems = [];
+		activeIndex = 0;
+		if (menuEl) {
+			menuEl.remove();
+			menuEl = null;
+		}
+	};
+
+	const readActiveMention = (): ActiveMention | null => {
+		const el = document.activeElement;
+		if (!(el instanceof HTMLElement)) return null;
+
+		const mentionRe = /(^|[\s([{"'„])@([^\s@]{0,60})$/;
+
+		// 1. Native LearnHarness PathInput (`[data-file-path-input]`)
+		const pathInput = el.matches("[data-file-path-input]") ? el : el.closest<HTMLElement>("[data-file-path-input]");
+		if (pathInput && pathInput.isContentEditable) {
+			const sel = window.getSelection();
+			if (!sel || !sel.isCollapsed || !sel.focusNode) return null;
+			if (sel.focusNode.nodeType !== Node.TEXT_NODE) return null;
+			const textNode = sel.focusNode as Text;
+			if (!pathInput.contains(textNode)) return null;
+			if (textNode.parentElement?.closest("[data-file-path-source]")) return null;
+
+			const offset = sel.focusOffset;
+			const before = textNode.data.slice(0, offset);
+			const m = mentionRe.exec(before);
+			if (!m) return null;
+			const query = m[2] ?? "";
+			const startOffset = offset - (1 + query.length);
+			if (startOffset < 0) return null;
+
+			let anchorRect = pathInput.getBoundingClientRect();
+			try {
+				const range = document.createRange();
+				range.setStart(textNode, startOffset);
+				range.setEnd(textNode, Math.min(textNode.data.length, Math.max(startOffset + 1, offset)));
+				const r = range.getBoundingClientRect();
+				if (r.width > 0 || r.height > 0) anchorRect = r;
+			} catch {
+				// fall back to editor rect
+			}
+
+			const nextChar = textNode.data[offset] ?? "";
+			const followedByWhitespace = /\s/.test(nextChar);
+			return {
+				kind: "path-input",
+				editor: pathInput,
+				query,
+				startOffset,
+				endOffset: offset,
+				textNode,
+				anchorRect,
+				followedByWhitespace,
+			};
+		}
+
+		// 2. Side Question textarea (`[data-testid="side-thread-input"]`)
+		if (el instanceof HTMLTextAreaElement && el.matches('[data-testid="side-thread-input"]')) {
+			if (el.selectionStart !== el.selectionEnd) return null;
+			const offset = el.selectionStart ?? 0;
+			const before = el.value.slice(0, offset);
+			const m = mentionRe.exec(before);
+			if (!m) return null;
+			const query = m[2] ?? "";
+			const startOffset = offset - (1 + query.length);
+			if (startOffset < 0) return null;
+			const nextChar = el.value[offset] ?? "";
+			return {
+				kind: "textarea",
+				editor: el,
+				query,
+				startOffset,
+				endOffset: offset,
+				anchorRect: el.getBoundingClientRect(),
+				followedByWhitespace: /\s/.test(nextChar),
+			};
+		}
+
+		return null;
+	};
+
+	const positionMenu = (menu: HTMLDivElement, rect: DOMRect) => {
+		const margin = 12;
+		const maxWidth = Math.min(420, window.innerWidth - margin * 2);
+		menu.style.maxWidth = `${maxWidth}px`;
+		const width = Math.max(280, Math.min(maxWidth, menu.offsetWidth || 360));
+		const height = menu.offsetHeight || 96;
+
+		let left = rect.left;
+		left = Math.max(margin, Math.min(window.innerWidth - margin - width, left));
+
+		let top = rect.top - height - 8;
+		if (top < margin) {
+			top = Math.min(window.innerHeight - margin - height, rect.bottom + 8);
+		}
+		top = Math.max(margin, top);
+
+		menu.style.left = `${Math.round(left)}px`;
+		menu.style.top = `${Math.round(top)}px`;
+	};
+
+	const selectItem = (item: MentionablePdfItem) => {
+		const mention = activeMention;
+		if (!mention) return;
+		closeMenu();
+		dismissedKey = null;
+
+		if (mention.kind === "path-input" && mention.textNode?.isConnected) {
+			const editor = mention.editor;
+			editor.focus({ preventScroll: true });
+			const sel = window.getSelection();
+			if (sel) {
+				const maxLen = mention.textNode.data.length;
+				const start = Math.max(0, Math.min(maxLen, mention.startOffset));
+				const end = Math.max(start, Math.min(maxLen, mention.endOffset));
+				sel.setBaseAndExtent(mention.textNode, start, mention.textNode, end);
+			}
+			// Dispatch LearnHarness's own native file-path chip insertion event
+			editor.dispatchEvent(new CustomEvent("lh:insert-file-paths", { detail: [item.path], bubbles: false }));
+
+			// Add a clean trailing space if not already followed by whitespace so typing continues seamlessly
+			if (!mention.followedByWhitespace) {
+				try {
+					const dt = new DataTransfer();
+					dt.setData("text/plain", " ");
+					editor.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+				} catch {
+					// ignore if ClipboardEvent constructor unavailable
+				}
+			}
+			return;
+		}
+
+		if (mention.kind === "textarea" && mention.editor instanceof HTMLTextAreaElement) {
+			const ta = mention.editor;
+			const insertText = mention.followedByWhitespace ? `\`${item.label}\`` : `\`${item.label}\` `;
+			const nextVal = ta.value.slice(0, mention.startOffset) + insertText + ta.value.slice(mention.endOffset);
+			const nextCaret = mention.startOffset + insertText.length;
+			const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+			if (setter) setter.call(ta, nextVal);
+			else ta.value = nextVal;
+			ta.focus({ preventScroll: true });
+			ta.setSelectionRange(nextCaret, nextCaret);
+			ta.dispatchEvent(new Event("input", { bubbles: true }));
+		}
+	};
+
+	const renderMenu = () => {
+		if (!activeMention || filteredItems.length === 0) {
+			if (menuEl) {
+				menuEl.remove();
+				menuEl = null;
+			}
+			return;
+		}
+		if (!menuEl) {
+			menuEl = document.createElement("div");
+			menuEl.className = "lhpv-mention-menu";
+			menuEl.setAttribute("role", "listbox");
+			menuEl.setAttribute("aria-label", "Mention PDF file");
+			menuEl.setAttribute("data-testid", "pdf-mention-menu");
+			menuEl.addEventListener("mousedown", (e) => {
+				// Prevent editor blur so selection remains intact for insertion
+				e.preventDefault();
+			});
+			document.body.appendChild(menuEl);
+		}
+
+		menuEl.replaceChildren();
+		const list = filteredItems.slice(0, 8);
+		activeIndex = Math.max(0, Math.min(list.length - 1, activeIndex));
+
+		list.forEach((item, idx) => {
+			const row = document.createElement("button");
+			row.type = "button";
+			row.role = "option";
+			row.className = "lhpv-mention-row";
+			row.setAttribute("data-active", idx === activeIndex ? "true" : "false");
+			row.setAttribute("aria-selected", idx === activeIndex ? "true" : "false");
+
+			const icon = document.createElement("span");
+			icon.className = "lhpv-mention-icon";
+			icon.setAttribute("aria-hidden", "true");
+			icon.innerHTML = PDF_ICON_SVG;
+
+			const primary = document.createElement("span");
+			primary.className = "lhpv-mention-title";
+			primary.textContent = item.title ?? item.label.replace(/\.pdf$/i, "");
+
+			const rightParts: string[] = [];
+			if (item.author) rightParts.push(item.author);
+			if (item.year) rightParts.push(item.year);
+			let metaText = rightParts.join(" ");
+			if (!metaText) {
+				metaText = item.title ? item.label : "PDF";
+			}
+
+			const metaEl = document.createElement("span");
+			metaEl.className = "lhpv-mention-meta";
+			metaEl.textContent = metaText;
+
+			row.append(icon, primary, metaEl);
+			row.addEventListener("mouseenter", () => {
+				if (activeIndex === idx) return;
+				activeIndex = idx;
+				if (!menuEl) return;
+				const rows = menuEl.querySelectorAll<HTMLElement>(".lhpv-mention-row");
+				rows.forEach((r, rIdx) => {
+					r.setAttribute("data-active", rIdx === idx ? "true" : "false");
+					r.setAttribute("aria-selected", rIdx === idx ? "true" : "false");
+				});
+			});
+			row.addEventListener("click", (e) => {
+				e.preventDefault();
+				e.stopPropagation();
+				selectItem(item);
+			});
+
+			menuEl!.appendChild(row);
+		});
+
+		positionMenu(menuEl, activeMention.anchorRect);
+		const activeRow = menuEl.querySelector<HTMLElement>('.lhpv-mention-row[data-active="true"]');
+		activeRow?.scrollIntoView({ block: "nearest" });
+	};
+
+	const applyItemsAndRender = (mention: ActiveMention, allItems: readonly MentionablePdfItem[]) => {
+		const scored = allItems
+			.map((item) => ({ item, score: scoreMentionCandidate(item, mention.query) }))
+			.filter((entry) => entry.score >= 0)
+			.sort((a, b) => b.score - a.score || a.item.label.localeCompare(b.item.label));
+
+		activeMention = mention;
+		filteredItems = scored.map((s) => s.item);
+		if (activeIndex >= filteredItems.length) activeIndex = 0;
+		renderMenu();
+	};
+
+	const refreshForCaret = () => {
+		const mention = readActiveMention();
+		if (!mention) {
+			dismissedKey = null;
+			closeMenu();
+			return;
+		}
+		const mentionKey = `${mention.startOffset}:${mention.query}`;
+		if (dismissedKey === mentionKey) {
+			closeMenu();
+			return;
+		}
+		dismissedKey = null;
+
+		const sessionId = opts.getSessionId();
+		const cached = opts.getCachedMentionablePdfs(sessionId);
+		if (cached.length > 0) {
+			applyItemsAndRender(mention, cached);
+		} else {
+			activeMention = mention;
+		}
+
+		const now = Date.now();
+		const needsFetch = cached.length === 0 || sessionId !== lastFetchSessionId || now - lastFetchAt > 4000;
+		if (needsFetch) {
+			lastFetchAt = now;
+			lastFetchSessionId = sessionId;
+			const seq = ++loadSeq;
+			void opts
+				.getMentionablePdfs(sessionId)
+				.then((fresh) => {
+					if (seq !== loadSeq) return;
+					const latest = readActiveMention();
+					if (!latest || dismissedKey === `${latest.startOffset}:${latest.query}`) return;
+					applyItemsAndRender(latest, fresh);
+				})
+				.catch(() => {});
+		}
+	};
+
+	let rafId = 0;
+	const scheduleRefresh = () => {
+		if (rafId) return;
+		rafId = window.requestAnimationFrame(() => {
+			rafId = 0;
+			refreshForCaret();
+		});
+	};
+
+	const onKeyDown = (event: KeyboardEvent) => {
+		if (!menuEl || !activeMention || filteredItems.length === 0) return;
+		const visibleCount = Math.min(8, filteredItems.length);
+
+		if (event.key === "ArrowDown") {
+			event.preventDefault();
+			event.stopPropagation();
+			event.stopImmediatePropagation();
+			activeIndex = (activeIndex + 1) % visibleCount;
+			renderMenu();
+			return;
+		}
+		if (event.key === "ArrowUp") {
+			event.preventDefault();
+			event.stopPropagation();
+			event.stopImmediatePropagation();
+			activeIndex = (activeIndex - 1 + visibleCount) % visibleCount;
+			renderMenu();
+			return;
+		}
+		if (event.key === "Enter" || event.key === "Tab") {
+			if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return;
+			const chosen = filteredItems[activeIndex];
+			if (chosen) {
+				event.preventDefault();
+				event.stopPropagation();
+				event.stopImmediatePropagation();
+				selectItem(chosen);
+			}
+			return;
+		}
+		if (event.key === "Escape") {
+			event.preventDefault();
+			event.stopPropagation();
+			event.stopImmediatePropagation();
+			dismissedKey = `${activeMention.startOffset}:${activeMention.query}`;
+			closeMenu();
+		}
+	};
+
+	const onPointerDown = (event: PointerEvent) => {
+		if (!menuEl) return;
+		const target = event.target instanceof Node ? event.target : null;
+		if (target && (menuEl.contains(target) || activeMention?.editor.contains(target))) return;
+		closeMenu();
+	};
+
+	const onFocusOut = (event: FocusEvent) => {
+		if (!menuEl) return;
+		const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+		if (next && menuEl.contains(next)) return;
+		window.setTimeout(() => {
+			if (!activeMention?.editor.contains(document.activeElement)) {
+				closeMenu();
+			}
+		}, 120);
+	};
+
+	document.addEventListener("input", scheduleRefresh, true);
+	document.addEventListener("keyup", scheduleRefresh, true);
+	document.addEventListener("selectionchange", scheduleRefresh);
+	document.addEventListener("keydown", onKeyDown, true);
+	document.addEventListener("pointerdown", onPointerDown, true);
+	document.addEventListener("focusout", onFocusOut, true);
+
+	return {
+		invalidate() {
+			lastFetchAt = 0;
+		},
+		dispose() {
+			closeMenu();
+			if (rafId) window.cancelAnimationFrame(rafId);
+			document.removeEventListener("input", scheduleRefresh, true);
+			document.removeEventListener("keyup", scheduleRefresh, true);
+			document.removeEventListener("selectionchange", scheduleRefresh);
+			document.removeEventListener("keydown", onKeyDown, true);
+			document.removeEventListener("pointerdown", onPointerDown, true);
+			document.removeEventListener("focusout", onFocusOut, true);
+		},
+	};
+}

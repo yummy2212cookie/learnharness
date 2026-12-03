@@ -2,8 +2,8 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { PluginBackendContext } from "learnharness-plugin-api";
-import { collectSessionPdfs, extractSessionCitations } from "./citations.ts";
-import { readSafeLocalPdf } from "./pdf-file.ts";
+import { collectSessionPdfs, extractSessionCitations, isPdfPath } from "./citations.ts";
+import { isSafeSiblingPdfDir, readFastPdfMetadata, readSafeLocalPdf } from "./pdf-file.ts";
 
 export interface PdfViewerSettings {
 	defaultDarkMode: boolean;
@@ -125,6 +125,115 @@ export function activate(ctx: PluginBackendContext): () => void {
 		};
 	});
 
+	const offListMentionablePdfs = ctx.handle("list-mentionable-pdfs", async (input) => {
+		assertActive();
+		const sessionId =
+			input && typeof input === "object" && !Array.isArray(input) && typeof (input as { sessionId?: unknown }).sessionId === "string"
+				? (input as { sessionId: string }).sessionId
+				: undefined;
+
+		const candidates: Array<{ path: string; source: "session" | "recent" | "folder" }> = [];
+		const seen = new Set<string>();
+		const addCandidate = (rawPath: string, source: "session" | "recent" | "folder") => {
+			const cleaned = rawPath.trim();
+			if (!isPdfPath(cleaned)) return;
+			const key = /^[a-z]:[\\/]/i.test(cleaned) ? cleaned.replace(/\\/g, "/").toLowerCase() : cleaned;
+			if (seen.has(key)) return;
+			seen.add(key);
+			candidates.push({ path: cleaned, source });
+		};
+
+		// 1. Current session PDFs first
+		const sessionDirs = new Set<string>();
+		if (sessionId && /^[A-Za-z0-9_-]+$/.test(sessionId)) {
+			try {
+				const cur = ctx.learning.getSession(sessionId);
+				if (cur) {
+					for (const pdf of collectSessionPdfs(cur.messages)) {
+						addCandidate(pdf.path, "session");
+						sessionDirs.add(path.dirname(pdf.path));
+					}
+				}
+			} catch {
+				// ignore invalid session lookup
+			}
+		}
+
+		// 2. Recent LearnHarness sessions (up to 40)
+		try {
+			const sessions = ctx.learning.listSessions();
+			for (const item of sessions.slice(0, 40)) {
+				if (item.id === sessionId) continue;
+				const rec = ctx.learning.getSession(item.id);
+				if (!rec) continue;
+				for (const pdf of collectSessionPdfs(rec.messages)) {
+					addCandidate(pdf.path, "recent");
+				}
+				if (candidates.length >= 60) break;
+			}
+		} catch {
+			// ignore session scan errors
+		}
+
+		// 3. Imported PDFs from Knowledge Sources (sources.json)
+		try {
+			const sources = ctx.learning.readGraphFile("sources.json");
+			if (Array.isArray(sources)) {
+				for (const src of sources) {
+					if (src && typeof src.filePath === "string") {
+						addCandidate(src.filePath, "recent");
+					}
+				}
+			}
+		} catch {
+			// ignore if sources.json absent
+		}
+
+		// 4. Sibling PDFs in the same course/project folder as current-session PDFs
+		for (const dir of sessionDirs) {
+			if (!isSafeSiblingPdfDir(dir)) continue;
+			try {
+				const entries = fs.readdirSync(dir, { withFileTypes: true });
+				let addedFromDir = 0;
+				for (const entry of entries) {
+					if (!entry.isFile() || !/\.pdf$/i.test(entry.name)) continue;
+					addCandidate(path.join(dir, entry.name), "folder");
+					if (++addedFromDir >= 25) break;
+				}
+			} catch {
+				// ignore unreadable directories
+			}
+		}
+
+		const enriched = await Promise.all(
+			candidates.slice(0, 60).map(async (c) => {
+				const meta = await readFastPdfMetadata(c.path);
+				if (!meta) return null;
+				return {
+					path: meta.resolvedPath,
+					label: meta.fileName,
+					...(meta.title ? { title: meta.title } : {}),
+					...(meta.author ? { author: meta.author } : {}),
+					...(meta.year ? { year: meta.year } : {}),
+					source: c.source,
+				};
+			}),
+		);
+
+		// Deduplicate after realpath resolution
+		const finalItems: NonNullable<(typeof enriched)[number]>[] = [];
+		const seenResolved = new Set<string>();
+		for (const item of enriched) {
+			if (!item) continue;
+			const key = /^[a-z]:[\\/]/i.test(item.path) ? item.path.replace(/\\/g, "/").toLowerCase() : item.path;
+			if (seenResolved.has(key)) continue;
+			seenResolved.add(key);
+			finalItems.push(item);
+			if (finalItems.length >= 50) break;
+		}
+		return { pdfs: finalItems };
+	});
+
 	const offGetAnnotations = ctx.handle("get-annotations", (input) => {
 		assertActive();
 		if (!input || typeof input !== "object" || Array.isArray(input)) {
@@ -187,6 +296,7 @@ export function activate(ctx: PluginBackendContext): () => void {
 		offReadPdf();
 		offSessionPdfs();
 		offSessionCitations();
+		offListMentionablePdfs();
 		offGetAnnotations();
 		offSaveAnnotations();
 		offGetSettings();

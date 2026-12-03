@@ -13,7 +13,7 @@ import {
 	resolveSessionPdfPath,
 	splitSearchSnippet,
 } from "../src/citations.ts";
-import { readSafeLocalPdf } from "../src/pdf-file.ts";
+import { readFastPdfMetadata, readSafeLocalPdf } from "../src/pdf-file.ts";
 
 describe("pdf-viewer citations & matching", () => {
 	it("round-trips #pdf-cite hrefs and canonicalizes unescaped spaces/colons", () => {
@@ -152,6 +152,20 @@ describe("pdf-viewer safe local PDF reader", () => {
 			const ok = await readSafeLocalPdf(validPdf);
 			assert.equal(ok.ok, true);
 			if (ok.ok) assert.equal(ok.fileName, "sample.pdf");
+
+			const metaPdf = path.join(tmp, "paper.pdf");
+			await fs.writeFile(
+				metaPdf,
+				Buffer.from(
+					"%PDF-1.7\n1 0 obj\n<< /Title (Abnahmetest f\\374r die Zustands\\374berwachung) /Author (Lukas Fischer & Kreiter) /CreationDate (D:20260401120000Z) >>\nendobj\n%%EOF\n",
+					"latin1",
+				),
+			);
+			const fastMeta = await readFastPdfMetadata(metaPdf);
+			assert.ok(fastMeta);
+			assert.equal(fastMeta.title, "Abnahmetest für die Zustandsüberwachung");
+			assert.equal(fastMeta.author, "Fischer");
+			assert.equal(fastMeta.year, "2026");
 
 			assert.equal((await readSafeLocalPdf(fakePdf)).ok, false);
 			assert.equal((await readSafeLocalPdf(txt)).ok, false);

@@ -126,3 +126,220 @@ export async function readSafeLocalPdf(rawPath: string): Promise<LocalPdfReadRes
 		await handle?.close().catch(() => {});
 	}
 }
+
+export interface FastPdfMetadata {
+	resolvedPath: string;
+	fileName: string;
+	title?: string;
+	author?: string;
+	year?: string;
+}
+
+const fastMetaCache = new Map<string, FastPdfMetadata>();
+
+function decodePdfLiteralString(raw: string): string {
+	let out = "";
+	for (let i = 0; i < raw.length; i++) {
+		const ch = raw[i]!;
+		if (ch === "\\" && i + 1 < raw.length) {
+			const next = raw[++i]!;
+			if (next === "n") out += "\n";
+			else if (next === "r") out += "\r";
+			else if (next === "t") out += "\t";
+			else if (next === "b") out += "\b";
+			else if (next === "f") out += "\f";
+			else if (next >= "0" && next <= "7") {
+				let oct = next;
+				if (i + 1 < raw.length && raw[i + 1]! >= "0" && raw[i + 1]! <= "7") oct += raw[++i]!;
+				if (i + 1 < raw.length && raw[i + 1]! >= "0" && raw[i + 1]! <= "7") oct += raw[++i]!;
+				out += String.fromCharCode(Number.parseInt(oct, 8));
+			} else {
+				out += next;
+			}
+		} else {
+			out += ch;
+		}
+	}
+	if (out.length >= 2 && out.charCodeAt(0) === 0xfe && out.charCodeAt(1) === 0xff) {
+		const chars: string[] = [];
+		for (let i = 2; i + 1 < out.length; i += 2) {
+			chars.push(String.fromCharCode((out.charCodeAt(i) << 8) | out.charCodeAt(i + 1)));
+		}
+		return chars.join("");
+	}
+	return out;
+}
+
+function decodePdfHexString(hexRaw: string): string {
+	const hex = hexRaw.replace(/\s+/g, "");
+	if (hex.length < 2) return "";
+	const bytes: number[] = [];
+	for (let i = 0; i + 1 < hex.length; i += 2) {
+		const b = Number.parseInt(hex.slice(i, i + 2), 16);
+		if (!Number.isNaN(b)) bytes.push(b);
+	}
+	if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+		const chars: string[] = [];
+		for (let i = 2; i + 1 < bytes.length; i += 2) {
+			chars.push(String.fromCharCode((bytes[i]! << 8) | bytes[i + 1]!));
+		}
+		return chars.join("");
+	}
+	return Buffer.from(bytes).toString("latin1");
+}
+
+function extractPdfInfoField(chunk: string, key: string): string | undefined {
+	const re = new RegExp(`/${key}\\s*(?:\\(((?:\\\\.|[^()\\\\])*)\\)|<([0-9A-Fa-f\\s]+)>)(?=[\\s/\\]>])`);
+	const m = re.exec(chunk);
+	if (!m) return undefined;
+	const decoded = m[1] !== undefined ? decodePdfLiteralString(m[1]) : m[2] !== undefined ? decodePdfHexString(m[2]) : "";
+	const cleaned = decoded.replace(/[\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim();
+	return cleaned || undefined;
+}
+
+function decodeXmlEntities(s: string): string {
+	return s
+		.replace(/&amp;/g, "&")
+		.replace(/&lt;/g, "<")
+		.replace(/&gt;/g, ">")
+		.replace(/&quot;/g, '"')
+		.replace(/&apos;/g, "'")
+		.replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number.parseInt(n, 10)))
+		.replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(Number.parseInt(h, 16)));
+}
+
+function extractXmpField(chunk: string, tag: string): string | undefined {
+	const blockRe = new RegExp(`<${tag}[^>]*>([\\s\\S]{1,800}?)</${tag}>`, "i");
+	const m = blockRe.exec(chunk);
+	if (!m) return undefined;
+	const liRe = /<rdf:li[^>]*>([^<]{1,400})<\/rdf:li>/gi;
+	const items: string[] = [];
+	for (const lm of m[1]!.matchAll(liRe)) {
+		const text = decodeXmlEntities(lm[1]!).replace(/\s+/g, " ").trim();
+		if (text) items.push(text);
+	}
+	if (items.length > 0) return items.join(", ");
+	const plain = decodeXmlEntities(m[1]!.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+	return plain || undefined;
+}
+
+function cleanPdfTitle(raw: string | undefined): string | undefined {
+	if (!raw) return undefined;
+	const cleaned = raw.replace(/\s+/g, " ").trim();
+	if (cleaned.length < 3) return undefined;
+	if (
+		/^(?:untitled|document\d*|slide\s*\d+|microsoft\s+(?:word|powerpoint|excel)|powerpoint\s+presentation|latex)$/i.test(cleaned) ||
+		/^microsoft\s+(?:word|powerpoint)\s*[-–—]/i.test(cleaned) ||
+		/\.(?:docx?|pptx?|xlsx?|tex|pdf)$/i.test(cleaned)
+	) {
+		return undefined;
+	}
+	return cleaned;
+}
+
+function formatShortAuthor(raw: string | undefined): string | undefined {
+	if (!raw) return undefined;
+	const cleaned = raw.replace(/\s+/g, " ").trim();
+	if (cleaned.length < 2 || /^(?:unknown|user|admin|author|owner|default)$/i.test(cleaned)) return undefined;
+	const firstAuthor = cleaned.split(/\s*[;,]\s*|\s+and\s+|\s*&\s*/i)[0]?.trim() ?? cleaned;
+	const words = firstAuthor.split(/\s+/).filter(Boolean);
+	const short = words.length > 1 ? words[words.length - 1]! : firstAuthor;
+	return short.length <= 28 ? short : `${short.slice(0, 26)}…`;
+}
+
+/**
+ * Lightweight, cached PDF metadata reader for `@pdfname` autocomplete:
+ * verifies the file exists & has `%PDF-` magic, then reads only the first 32 KB
+ * and last 64 KB to extract Title, Author, and Year in sub-millisecond time.
+ */
+export async function readFastPdfMetadata(rawPath: string): Promise<FastPdfMetadata | null> {
+	if (typeof rawPath !== "string" || !rawPath.trim()) return null;
+	const expanded = expandLocalPath(rawPath);
+	if (isProtectedPath(expanded)) return null;
+
+	let resolvedPath: string;
+	try {
+		resolvedPath = await fs.realpath(expanded);
+	} catch {
+		return null;
+	}
+	if (isProtectedPath(resolvedPath)) return null;
+	if (path.extname(resolvedPath).toLowerCase() !== ".pdf") return null;
+
+	let stat;
+	try {
+		stat = await fs.stat(resolvedPath);
+	} catch {
+		return null;
+	}
+	if (!stat.isFile() || stat.size === 0 || stat.size > MAX_PDF_BYTES) return null;
+
+	const cacheKey = `${resolvedPath}:${stat.mtimeMs}`;
+	const cached = fastMetaCache.get(cacheKey);
+	if (cached) return cached;
+
+	let handle: fs.FileHandle | undefined;
+	try {
+		handle = await fs.open(resolvedPath, "r");
+		const headLen = Math.min(stat.size, 32 * 1024);
+		const headBuf = Buffer.alloc(headLen);
+		const { bytesRead } = await handle.read(headBuf, 0, headLen, 0);
+		if (bytesRead < PDF_MAGIC.length || !headBuf.subarray(0, PDF_MAGIC.length).equals(PDF_MAGIC)) {
+			return null;
+		}
+		let combined = headBuf.subarray(0, bytesRead).toString("latin1");
+		if (stat.size > headLen) {
+			const tailLen = Math.min(stat.size - headLen, 64 * 1024);
+			const tailBuf = Buffer.alloc(tailLen);
+			const tailRead = await handle.read(tailBuf, 0, tailLen, stat.size - tailLen);
+			combined += "\n" + tailBuf.subarray(0, tailRead.bytesRead).toString("latin1");
+		}
+
+		const title = cleanPdfTitle(extractXmpField(combined, "dc:title") ?? extractPdfInfoField(combined, "Title"));
+		const author = formatShortAuthor(extractXmpField(combined, "dc:creator") ?? extractPdfInfoField(combined, "Author"));
+		const dateRaw =
+			extractPdfInfoField(combined, "CreationDate") ??
+			extractXmpField(combined, "xmp:CreateDate") ??
+			extractPdfInfoField(combined, "ModDate");
+		const yearMatch = dateRaw ? /(?:D:)?((?:19|20)\d{2})/.exec(dateRaw) : null;
+		const year = yearMatch ? yearMatch[1] : undefined;
+
+		const meta: FastPdfMetadata = {
+			resolvedPath,
+			fileName: path.basename(resolvedPath),
+			...(title ? { title } : {}),
+			...(author ? { author } : {}),
+			...(year ? { year } : {}),
+		};
+		if (fastMetaCache.size > 200) {
+			const oldest = fastMetaCache.keys().next().value;
+			if (oldest) fastMetaCache.delete(oldest);
+		}
+		fastMetaCache.set(cacheKey, meta);
+		return meta;
+	} catch {
+		return null;
+	} finally {
+		await handle?.close().catch(() => {});
+	}
+}
+
+/** True when `dirPath` is safe to scan shallowly for sibling PDFs (skips broad user roots). */
+export function isSafeSiblingPdfDir(dirPath: string): boolean {
+	const resolved = path.resolve(dirPath);
+	if (isProtectedPath(resolved)) return false;
+	const home = path.resolve(os.homedir());
+	const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+	const rNorm = norm(resolved);
+	const hNorm = norm(home);
+	if (rNorm === "" || rNorm === "/" || /^[a-z]:$/.test(rNorm)) return false;
+	if (
+		rNorm === hNorm ||
+		rNorm === `${hNorm}/desktop` ||
+		rNorm === `${hNorm}/downloads` ||
+		rNorm === `${hNorm}/documents`
+	) {
+		return false;
+	}
+	return true;
+}

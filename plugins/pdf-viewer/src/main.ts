@@ -16,10 +16,12 @@ import {
 import {
 	createNativeSideQuestionBridge,
 	insertNativePdfCitation,
+	installPdfMentionAutocomplete,
 	installTranscriptObservers,
 	mountDomSidePanel,
 	sessionIdFromPathname,
 	type DomSidePanelHandle,
+	type MentionablePdfItem,
 	type SessionCitationMeta,
 } from "./dom-bridge.ts";
 import {
@@ -65,6 +67,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 
 	const panels = new Map<string, SessionPanelOwner>();
 	const knownPdfsBySession = new Map<string, SessionPdf[]>();
+	const mentionablePdfsByKey = new Map<string, MentionablePdfItem[]>();
 	const citationsBySession = new Map<string, SessionCitationMeta[]>();
 	let activeHighlightKey = "";
 	let requestSerial = 0;
@@ -193,9 +196,50 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 	});
 	cleanups.push(() => transcriptObservers.dispose());
 	cleanups.push(() => disposePreviewCache());
+
+	const mergeCachedMeta = (items: readonly MentionablePdfItem[]): MentionablePdfItem[] =>
+		items.map((item) => {
+			const cached = getCachedPdfMetadata(item.path);
+			if (!cached) return item;
+			return {
+				...item,
+				title: item.title ?? cached.title,
+				author: item.author ?? cached.author,
+				year: item.year ?? cached.year,
+			};
+		});
+
+	const pdfMentionAutocomplete = installPdfMentionAutocomplete({
+		getSessionId: currentSessionId,
+		getCachedMentionablePdfs: (sid) => {
+			const key = sid ?? "__global__";
+			const cached = mentionablePdfsByKey.get(key);
+			if (cached && cached.length > 0) return mergeCachedMeta(cached);
+			const sessionPdfs = sid ? knownPdfsBySession.get(sid) ?? [] : [];
+			return mergeCachedMeta(
+				sessionPdfs.map((p) => ({ path: p.path, label: p.label, source: "session" as const })),
+			);
+		},
+		getMentionablePdfs: async (sid) => {
+			const key = sid ?? "__global__";
+			try {
+				const res = await ctx.call<{ pdfs: MentionablePdfItem[] }>("list-mentionable-pdfs", {
+					...(sid ? { sessionId: sid } : {}),
+				});
+				const list = Array.isArray(res?.pdfs) ? mergeCachedMeta(res.pdfs) : [];
+				mentionablePdfsByKey.set(key, list);
+				return list;
+			} catch {
+				return mentionablePdfsByKey.get(key) ?? [];
+			}
+		},
+	});
+	cleanups.push(() => pdfMentionAutocomplete.dispose());
+
 	cleanups.push(
 		ctx.onAppEvent((event) => {
 			if (event.type === "record-changed" || event.type === "turn-settled") {
+				pdfMentionAutocomplete.invalidate();
 				const sid = currentSessionId();
 				if (sid && (!("chatId" in event) || event.chatId === sid)) {
 					refreshSessionCitations(sid);
