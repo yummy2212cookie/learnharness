@@ -1489,12 +1489,31 @@ export function installPdfMentionAutocomplete(opts: {
 		if (pathInput && pathInput.isContentEditable) {
 			const sel = window.getSelection();
 			if (!sel || !sel.isCollapsed || !sel.focusNode) return null;
-			if (sel.focusNode.nodeType !== Node.TEXT_NODE) return null;
-			const textNode = sel.focusNode as Text;
+			let textNode: Text | null = null;
+			let offset = 0;
+			if (sel.focusNode.nodeType === Node.TEXT_NODE) {
+				textNode = sel.focusNode as Text;
+				offset = sel.focusOffset;
+			} else if (sel.focusNode.nodeType === Node.ELEMENT_NODE) {
+				// Chromium often places the caret on the contentEditable container element after DOM updates
+				const container = sel.focusNode as Element;
+				const idx = sel.focusOffset;
+				const prevChild = idx > 0 ? container.childNodes[idx - 1] : null;
+				if (prevChild?.nodeType === Node.TEXT_NODE) {
+					textNode = prevChild as Text;
+					offset = textNode.data.length;
+				} else {
+					const curChild = container.childNodes[idx] ?? null;
+					if (curChild?.nodeType === Node.TEXT_NODE) {
+						textNode = curChild as Text;
+						offset = 0;
+					}
+				}
+			}
+			if (!textNode) return null;
 			if (!pathInput.contains(textNode)) return null;
 			if (textNode.parentElement?.closest("[data-file-path-source]")) return null;
 
-			const offset = sel.focusOffset;
 			const before = textNode.data.slice(0, offset);
 			const m = mentionRe.exec(before);
 			if (!m) return null;
