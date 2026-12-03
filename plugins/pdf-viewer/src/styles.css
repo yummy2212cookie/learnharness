@@ -750,6 +750,11 @@
 	mix-blend-mode: screen;
 }
 
+/* Subtle page hairline when inverted PDF pages blend seamlessly into the dark theme void */
+[data-pdf-color-scheme="dark"] [data-page-number] {
+	box-shadow: 0 0 0 1px color-mix(in oklab, var(--border) 50%, transparent);
+}
+
 .lh-pdf-highlight-pulse {
 	animation: lh-pdf-highlight-pulse 1.3s ease-out;
 }

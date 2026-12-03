@@ -1060,6 +1060,92 @@ function DocumentRibbon({
 	);
 }
 
+const FALLBACK_VOID_DARK_COLORS = {
+	background: "#080808",
+	foreground: "#ededed",
+};
+
+/** Resolve any CSS color (hex, rgb, hsl, oklch, oklab, color-mix) into exact sRGB + hex
+ *  via a 1x1 canvas so Lector's `darkModeColors` matches the active LearnHarness theme. */
+function resolveCssColorToHex(cssValue: string): { hex: string; luminance: number } | null {
+	if (typeof document === "undefined" || !cssValue.trim()) return null;
+	try {
+		const canvas = document.createElement("canvas");
+		canvas.width = 1;
+		canvas.height = 1;
+		const ctx2d = canvas.getContext("2d", { willReadFrequently: true });
+		if (!ctx2d) return null;
+		ctx2d.clearRect(0, 0, 1, 1);
+		ctx2d.fillStyle = cssValue.trim();
+		ctx2d.fillRect(0, 0, 1, 1);
+		const [r, g, b, a] = ctx2d.getImageData(0, 0, 1, 1).data;
+		if (a === 0) return null;
+		const hex = `#${r!.toString(16).padStart(2, "0")}${g!.toString(16).padStart(2, "0")}${b!.toString(16).padStart(2, "0")}`;
+		const toLin = (c: number) => {
+			const s = c / 255;
+			return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+		};
+		const luminance = 0.2126 * toLin(r!) + 0.7152 * toLin(g!) + 0.0722 * toLin(b!);
+		return { hex, luminance };
+	} catch {
+		return null;
+	}
+}
+
+function readThemeDarkModeColors(): { background: string; foreground: string } {
+	if (typeof window === "undefined" || typeof document === "undefined") {
+		return FALLBACK_VOID_DARK_COLORS;
+	}
+	const rootStyle = window.getComputedStyle(document.documentElement);
+	const bodyStyle = window.getComputedStyle(document.body);
+	const bgRaw = rootStyle.getPropertyValue("--background").trim();
+	const fgRaw = rootStyle.getPropertyValue("--foreground").trim();
+	const bg = resolveCssColorToHex(bgRaw) ?? resolveCssColorToHex(bodyStyle.backgroundColor);
+	const fg = resolveCssColorToHex(fgRaw) ?? resolveCssColorToHex(bodyStyle.color);
+
+	// Only inherit `--background` when the active LearnHarness theme itself is dark;
+	// if the user is on a light theme and inverts the PDF, use deep void dark.
+	if (bg && bg.luminance < 0.25) {
+		return {
+			background: bg.hex,
+			foreground: fg && fg.luminance > 0.35 ? fg.hex : FALLBACK_VOID_DARK_COLORS.foreground,
+		};
+	}
+	return FALLBACK_VOID_DARK_COLORS;
+}
+
+function useThemeDarkModeColors(): { background: string; foreground: string } {
+	const [colors, setColors] = useState<{ background: string; foreground: string }>(() => readThemeDarkModeColors());
+
+	useEffect(() => {
+		const update = () => {
+			const next = readThemeDarkModeColors();
+			setColors((prev) =>
+				prev.background === next.background && prev.foreground === next.foreground ? prev : next,
+			);
+		};
+		update();
+		const observer = new MutationObserver(update);
+		observer.observe(document.documentElement, {
+			attributes: true,
+			attributeFilter: ["class", "style", "data-theme", "data-color-scheme"],
+		});
+		observer.observe(document.body, {
+			attributes: true,
+			attributeFilter: ["class", "style", "data-theme"],
+		});
+		// Also catch dynamic <style> sheet injection when Appearance themes switch in Settings
+		const headObserver = new MutationObserver(update);
+		headObserver.observe(document.head, { childList: true, subtree: true, characterData: true });
+		return () => {
+			observer.disconnect();
+			headObserver.disconnect();
+		};
+	}, []);
+
+	return colors;
+}
+
 export function LectorDocument({
 	ctx,
 	bytes,
@@ -1075,6 +1161,7 @@ export function LectorDocument({
 	onError,
 }: LectorDocumentProps) {
 	const [colorScheme, setColorScheme] = useState<"light" | "dark">(defaultDarkMode ? "dark" : "light");
+	const darkModeColors = useThemeDarkModeColors();
 	const [sidebarOpen, setSidebarOpen] = useState(false);
 	const [highlightStatus, setHighlightStatus] = useState<HighlightStatus>({ kind: "idle" });
 	const [pulseKey, setPulseKey] = useState(0);
@@ -1092,6 +1179,7 @@ export function LectorDocument({
 				key={documentKey}
 				source={source}
 				colorScheme={colorScheme}
+				darkModeColors={darkModeColors}
 				isZoomFitWidth
 				loader={<div className="lhpv-empty">Rendering PDF…</div>}
 				onError={(err) =>
@@ -1126,7 +1214,11 @@ export function LectorDocument({
 				/>
 
 				<div className="lhpv-body" data-pdf-color-scheme={colorScheme}>
-					<div ref={viewportRef} className="lhpv-viewport">
+					<div
+						ref={viewportRef}
+						className="lhpv-viewport"
+						style={colorScheme === "dark" ? { background: darkModeColors.background } : undefined}
+					>
 						<PdfSelectionToolbar
 							documentKey={documentKey}
 							viewportRef={viewportRef}

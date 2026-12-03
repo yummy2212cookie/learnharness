@@ -231,7 +231,11 @@ function SmoothPageThumbnail({
 					alt={`Page ${pageNumber}`}
 					draggable={false}
 					className="lhpv-thumb-canvas"
-					style={colorScheme === "dark" ? { filter: "invert(0.88) hue-rotate(180deg)" } : undefined}
+					style={
+						colorScheme === "dark"
+							? { filter: "invert(0.96) hue-rotate(180deg)", background: "var(--background)" }
+							: undefined
+					}
 				/>
 			) : (
 				<div className="lhpv-thumb-placeholder" aria-hidden="true" />
