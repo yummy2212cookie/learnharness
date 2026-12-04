@@ -41,6 +41,7 @@ import {
 	type PdfHighlightColorPreset,
 } from "./annotations-storage.ts";
 import {
+	expandMatchToSentenceBounds,
 	filePathLabel,
 	findBestContextPassageOnPage,
 	findTextMatchOnPage,
@@ -73,6 +74,7 @@ export interface LectorDocumentProps {
 	targetPage: number | null;
 	highlightText: string | null;
 	highlightInferred?: boolean;
+	highlightContextHint?: string;
 	highlightRequestId: number;
 	defaultDarkMode: boolean;
 	onClearHighlight: () => void;
@@ -601,6 +603,7 @@ function CitationHighlightController({
 	targetPage,
 	highlightText,
 	highlightInferred,
+	highlightContextHint,
 	highlightRequestId,
 	onStatusChange,
 	onPulse,
@@ -608,6 +611,7 @@ function CitationHighlightController({
 	targetPage: number | null;
 	highlightText: string | null;
 	highlightInferred?: boolean;
+	highlightContextHint?: string;
 	highlightRequestId: number;
 	onStatusChange: (status: HighlightStatus) => void;
 	onPulse: () => void;
@@ -700,9 +704,11 @@ function CitationHighlightController({
 				abort.signal,
 			);
 			if (abort.signal.aborted) return null;
-			const match =
-				findTextMatchOnPage(rawText, query, { lineBreakOffsets }) ??
+			const rawMatch =
+				findTextMatchOnPage(rawText, query, { lineBreakOffsets, contextHint: highlightContextHint }) ??
 				(allowContextFallback ? findBestContextPassageOnPage(rawText, query, { lineBreakOffsets }) : null);
+			// Expand matched snippets cleanly to full enclosing sentence boundaries so meaningful context isn't cut off mid-sentence
+			const match = rawMatch ? expandMatchToSentenceBounds(rawText, rawMatch, lineBreakOffsets) : null;
 			return { pageNum, pageProxy, rawText, match };
 		};
 
@@ -825,7 +831,7 @@ function CitationHighlightController({
 			window.removeEventListener("wheel", markUserScroll, true);
 			window.removeEventListener("pointerdown", markUserScroll, true);
 		};
-	}, [virtualizer, totalPages, targetPage, highlightText, highlightInferred, highlightRequestId]);
+	}, [virtualizer, totalPages, targetPage, highlightText, highlightInferred, highlightContextHint, highlightRequestId]);
 
 	return null;
 }
@@ -1285,6 +1291,7 @@ export function LectorDocument({
 	targetPage,
 	highlightText,
 	highlightInferred,
+	highlightContextHint,
 	highlightRequestId,
 	defaultDarkMode,
 	onClearHighlight,
@@ -1324,6 +1331,7 @@ export function LectorDocument({
 					targetPage={targetPage}
 					highlightText={highlightText}
 					highlightInferred={highlightInferred}
+					highlightContextHint={highlightContextHint}
 					highlightRequestId={highlightRequestId}
 					onStatusChange={setHighlightStatus}
 					onPulse={handlePulse}

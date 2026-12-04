@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import {
 	buildPdfCitationHref,
 	collectSessionPdfs,
+	expandMatchToSentenceBounds,
 	extractSessionCitations,
 	findBestContextPassageOnPage,
 	findTextMatchOnPage,
@@ -173,6 +174,50 @@ describe("pdf-viewer citations & matching", () => {
 		const matchedSlice = pageText.slice(ctxMatch.matchIndex, ctxMatch.matchIndex + ctxMatch.matchLength);
 		assert.ok(matchedSlice.includes("operativen Weg"));
 		assert.equal(findBestContextPassageOnPage(pageText, "Quantenmechanik und Supraleitung im Labor"), null);
+	});
+
+	it("expands short quotes to full sentence bounds across glued PDF line breaks and disambiguates repeated quotes with IDF", () => {
+		const lines = [
+			"3.1 Vision",
+			"Eine Vision beschreibt den künftigen Zustand des Unternehmens, z. B. ohne Rücksicht auf Hindernisse.",
+			"Geschäftsziele konkretisieren die Vision mit einem Wert von 0.696 im Modell.",
+		];
+		const lineBreakOffsets = new Set<number>();
+		let rawText = "";
+		for (const line of lines) {
+			rawText += line;
+			lineBreakOffsets.add(rawText.length);
+		}
+		const shortHit = findTextMatchOnPage(rawText, "den künftigen Zustand des Unternehmens", { lineBreakOffsets });
+		assert.ok(shortHit);
+		const expanded = expandMatchToSentenceBounds(rawText, shortHit, lineBreakOffsets);
+		assert.equal(
+			rawText.slice(expanded.matchIndex, expanded.matchIndex + expanded.matchLength),
+			"Eine Vision beschreibt den künftigen Zustand des Unternehmens, z. B. ohne Rücksicht auf Hindernisse.",
+		);
+
+		// Multi-occurrence disambiguation: pick the body paragraph matching contextHint over the heading
+		const dupPage =
+			"Vision und Mission\n\n" +
+			"Im ersten Absatz geht es um allgemeine Prozesssteuerung im Unternehmen.\n\n" +
+			"Vision und Mission bilden gemeinsam die Brücke zur langfristigen Strategie und den messbaren OKR-Zielen.";
+		const chosen = findTextMatchOnPage(dupPage, "Vision und Mission", {
+			contextHint: "Sie bilden gemeinsam die Brücke zur Strategie und OKR-Zielen",
+		});
+		assert.ok(chosen);
+		assert.ok(chosen.matchIndex > 50, "Expected body occurrence instead of heading");
+
+		// Page-level IDF weighting: repeated generic words ("Prozess", "Modell", "Unternehmen") should not hijack a match
+		const idfPage =
+			"Das Prozess Modell im Unternehmen steuert jeden Prozess im Modell des Unternehmens. " +
+			"Im Gegensatz dazu trennt das Business Motivation Model strikt zwischen End (Zweck) und Means (Mitteln) für die Governance.";
+		const idfHit = findBestContextPassageOnPage(
+			idfPage,
+			"Das Modell unterscheidet zwischen Governance, End und Means",
+		);
+		assert.ok(idfHit);
+		const idfSlice = idfPage.slice(idfHit.matchIndex, idfHit.matchIndex + idfHit.matchLength);
+		assert.ok(idfSlice.includes("Governance") && idfSlice.includes("Means"));
 	});
 });
 

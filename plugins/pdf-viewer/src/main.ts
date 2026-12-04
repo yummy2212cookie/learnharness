@@ -183,6 +183,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 				page: req.page,
 				quote: req.quote,
 				quoteInferred: req.quoteInferred,
+				contextHint: req.contextHint,
 			});
 		},
 		onOpenFile: (req) => {
@@ -336,6 +337,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 		page?: number;
 		quote?: string;
 		quoteInferred?: boolean;
+		contextHint?: string;
 		knownPdfs?: SessionPdf[];
 	}) => {
 		if (disposed || ctx.signal.aborted) return;
@@ -375,6 +377,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 				targetPage: opts.page ?? existing.state.targetPage ?? 1,
 				highlightText: opts.quote ?? null,
 				highlightInferred: Boolean(opts.quoteInferred),
+				highlightContextHint: opts.contextHint,
 				highlightRequestId: nextRequestId,
 				defaultDarkMode: settings.defaultDarkMode,
 			};
@@ -416,6 +419,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 				targetPage: opts.page ?? 1,
 				highlightText: opts.quote ?? null,
 				highlightInferred: Boolean(opts.quoteInferred),
+				highlightContextHint: opts.contextHint,
 				highlightRequestId: nextRequestId,
 				defaultDarkMode: settings.defaultDarkMode,
 			},

@@ -534,6 +534,12 @@ export interface FindTextMatchOptions {
 	 * together and allows hyphenated line wraps to de-hyphenate cleanly.
 	 */
 	lineBreakOffsets?: ReadonlySet<number>;
+	/**
+	 * Optional surrounding chat sentence/clause used internally to disambiguate
+	 * short quotes that occur multiple times on the same PDF page (e.g. both in
+	 * a heading/caption and in the body paragraph).
+	 */
+	contextHint?: string;
 }
 
 function buildNormalizedText(raw: string, lineBreakOffsets?: ReadonlySet<number>): NormalizedWithMap {
@@ -674,6 +680,89 @@ function tokensRoughlyEqual(a: string, b: string): boolean {
 	return false;
 }
 
+function computePageTokenFreq(pTokens: readonly WordToken[]): Map<string, number> {
+	const freq = new Map<string, number>();
+	for (const t of pTokens) {
+		freq.set(t.word, (freq.get(t.word) ?? 0) + 1);
+	}
+	return freq;
+}
+
+function tokenIdfWeight(word: string, freq: ReadonlyMap<string, number>): number {
+	const count = freq.get(word) ?? 1;
+	// 1 occurrence => 1.0; 2 => 0.63; 5 => 0.39; 10 => 0.28
+	return 1 / Math.log2(1 + count);
+}
+
+/** Disambiguate when a short quote matches multiple occurrences on the same page. */
+function pickBestOccurrence(
+	pageText: string,
+	candidates: ReadonlyArray<{ start: number; end: number }>,
+	lineBreakOffsets?: ReadonlySet<number>,
+	contextHint?: string,
+): { start: number; end: number } {
+	if (candidates.length <= 1) return candidates[0]!;
+	const pTokens = tokenizeWords(pageText, lineBreakOffsets);
+	const freq = computePageTokenFreq(pTokens);
+
+	const hintContent: string[] = [];
+	if (contextHint && contextHint.trim().length >= 8) {
+		for (const tok of tokenizeWords(contextHint).map((t) => t.word)) {
+			if (tok.length < 4 || CITATION_STOPWORDS.has(tok)) continue;
+			if (!hintContent.some((e) => tokensRoughlyEqual(e, tok))) hintContent.push(tok);
+		}
+	}
+
+	let best = candidates[0]!;
+	let bestScore = -1;
+
+	for (const cand of candidates) {
+		const winStart = Math.max(0, cand.start - 140);
+		const winEnd = Math.min(pageText.length, cand.end + 160);
+		const winSlice = pageText.slice(winStart, winEnd);
+		const winTokens = tokenizeWords(winSlice);
+		const candRelMid = (cand.start + cand.end) / 2 - winStart;
+
+		// Tight same-sentence slice (does not bleed across paragraph breaks or other sentences)
+		const expanded = expandMatchToSentenceBounds(
+			pageText,
+			{ matchIndex: cand.start, matchLength: cand.end - cand.start, score: 1, strategy: "exact" },
+			lineBreakOffsets,
+		);
+		const sentStart = expanded.matchIndex;
+		const sentEnd = expanded.matchIndex + expanded.matchLength;
+
+		let score = 0;
+		if (hintContent.length > 0) {
+			const matched = new Set<number>();
+			for (const wt of winTokens) {
+				const idx = hintContent.findIndex((hw, i) => !matched.has(i) && tokensRoughlyEqual(hw, wt.word));
+				if (idx !== -1) {
+					matched.add(idx);
+					const absPos = winStart + wt.origStart;
+					const inSameSentence = absPos >= sentStart && absPos <= sentEnd;
+					const dist = Math.abs(wt.origStart - candRelMid);
+					const proximity = inSameSentence ? 1.5 : 0.45 / (1 + dist / 60);
+					score += tokenIdfWeight(wt.word, freq) * proximity * (1 + Math.min(0.4, wt.word.length / 20));
+				}
+			}
+		}
+
+		// Prefer occurrences inside real body sentences over short standalone headings
+		const sentLen = sentEnd - sentStart;
+		if (sentLen > cand.end - cand.start + 15 && /[.!?]/.test(pageText.slice(sentStart, sentEnd))) {
+			score += 0.35;
+		}
+
+		if (score > bestScore) {
+			bestScore = score;
+			best = cand;
+		}
+	}
+
+	return best;
+}
+
 /**
  * Locate a cited passage inside a PDF page's raw concatenated PDF.js text
  * (`item.str` joined verbatim, matching Lector's `calculateHighlightRects`).
@@ -685,15 +774,23 @@ export function findTextMatchOnPage(
 ): PdfTextMatch | null {
 	const trimmedQuery = query.trim();
 	if (!pageText || !trimmedQuery) return null;
-	const { lineBreakOffsets } = options;
+	const { lineBreakOffsets, contextHint } = options;
 
-	// 1. Fast exact case-insensitive match
+	// 1. Fast exact case-insensitive match (disambiguating repeated occurrences when contextHint is available)
 	const lowerPage = pageText.toLowerCase();
 	const lowerQuery = trimmedQuery.toLowerCase();
 	if (lowerPage.length === pageText.length && lowerQuery.length === trimmedQuery.length) {
-		const idx = lowerPage.indexOf(lowerQuery);
-		if (idx !== -1) {
-			return { matchIndex: idx, matchLength: trimmedQuery.length, score: 1, strategy: "exact" };
+		const hits: Array<{ start: number; end: number }> = [];
+		let pos = 0;
+		while (hits.length < 8) {
+			const idx = lowerPage.indexOf(lowerQuery, pos);
+			if (idx === -1) break;
+			hits.push({ start: idx, end: idx + trimmedQuery.length });
+			pos = idx + Math.max(1, trimmedQuery.length);
+		}
+		if (hits.length > 0) {
+			const chosen = pickBestOccurrence(pageText, hits, lineBreakOffsets, contextHint);
+			return { matchIndex: chosen.start, matchLength: chosen.end - chosen.start, score: 1, strategy: "exact" };
 		}
 	}
 
@@ -701,11 +798,20 @@ export function findTextMatchOnPage(
 	const normPage = buildNormalizedText(pageText, lineBreakOffsets);
 	const normQuery = buildNormalizedText(trimmedQuery).norm;
 	if (normQuery.length >= 2) {
-		const idx = normPage.norm.indexOf(normQuery);
-		if (idx !== -1) {
-			const start = normPage.origStart[idx]!;
-			const end = normPage.origEnd[idx + normQuery.length - 1]!;
-			return { matchIndex: start, matchLength: end - start, score: 0.96, strategy: "normalized" };
+		const hits: Array<{ start: number; end: number }> = [];
+		let pos = 0;
+		while (hits.length < 8) {
+			const idx = normPage.norm.indexOf(normQuery, pos);
+			if (idx === -1) break;
+			hits.push({
+				start: normPage.origStart[idx]!,
+				end: normPage.origEnd[idx + normQuery.length - 1]!,
+			});
+			pos = idx + Math.max(1, normQuery.length);
+		}
+		if (hits.length > 0) {
+			const chosen = pickBestOccurrence(pageText, hits, lineBreakOffsets, contextHint);
+			return { matchIndex: chosen.start, matchLength: chosen.end - chosen.start, score: 0.96, strategy: "normalized" };
 		}
 	}
 
@@ -854,11 +960,172 @@ export function findTextMatchOnPage(
 	return null;
 }
 
+const SENTENCE_ABBREV_RE =
+	/(?:^|[\s([„"'])(?:z\.\s*B|d\.\s*h|u\.\s*a|bzw|vgl|ca|etc|e\.\s*g|i\.\s*e|vs|Dr|Prof|Fig|Tab|Abb|Kap|Nr|No|Vol|Eq|Sec|Abs|Art|S|p|pp)$/i;
+
+function isSentenceTerminatorAt(pageText: string, idx: number, lineBreakOffsets?: ReadonlySet<number>): boolean {
+	const ch = pageText[idx];
+	if (ch !== "." && ch !== "!" && ch !== "?") return false;
+
+	// Check what follows the punctuation (allow closing quotes/brackets before space or PDF line break)
+	let afterIdx = idx + 1;
+	while (afterIdx < pageText.length && /["”’)\]]/.test(pageText[afterIdx]!)) afterIdx++;
+	const followedByBoundary =
+		afterIdx >= pageText.length ||
+		/\s/.test(pageText[afterIdx]!) ||
+		Boolean(lineBreakOffsets?.has(afterIdx));
+	if (!followedByBoundary) return false;
+
+	if (ch === ".") {
+		// Skip decimals / version or section numbers like `0.696` or `3.1`
+		const prevChar = idx > 0 ? pageText[idx - 1]! : "";
+		const nextChar = idx + 1 < pageText.length ? pageText[idx + 1]! : "";
+		if (/\d/.test(prevChar) && /\d/.test(nextChar)) return false;
+		// Skip numbered list / section prefixes like `3. ` or `3.1 ` followed by text
+		const beforeShort = pageText.slice(Math.max(0, idx - 16), idx);
+		if (/(?:^|\s)\d{1,3}$/.test(beforeShort) && !lineBreakOffsets?.has(afterIdx)) return false;
+		// Skip first period of multi-part single-letter abbreviations (`z. B.`, `d. h.`, `u. a.`, `e. g.`, `i. e.`)
+		if (
+			/(?:^|[\s([„"'])[A-Za-zÄÖÜäöü]$/.test(beforeShort) &&
+			/^\s*[A-Za-zÄÖÜäöü]\./.test(pageText.slice(idx + 1, idx + 5))
+		) {
+			return false;
+		}
+		// Skip common German/English abbreviations (`z. B.`, `e.g.`, `Fig.`, `S.`, etc.)
+		if (SENTENCE_ABBREV_RE.test(beforeShort)) return false;
+	}
+
+	return true;
+}
+
+/**
+ * Expand a matched snippet cleanly to its enclosing full sentence(s) while respecting
+ * PDF.js `lineBreakOffsets` (so `...Satzende.Der nächste...` is recognized even without
+ * a space), skipping abbreviations/decimals, and stopping at bullet markers.
+ */
+export function expandMatchToSentenceBounds(
+	pageText: string,
+	match: PdfTextMatch,
+	lineBreakOffsets?: ReadonlySet<number>,
+): PdfTextMatch {
+	const origStart = Math.max(0, match.matchIndex);
+	const origEnd = Math.min(pageText.length, match.matchIndex + match.matchLength);
+	if (origEnd <= origStart) return match;
+
+	// Walk backwards up to 240 chars to the start of the sentence
+	const minSearch = Math.max(0, origStart - 240);
+	let start = origStart;
+	let foundStartBoundary = false;
+
+	for (let i = origStart - 1; i >= minSearch; i--) {
+		const ch = pageText[i]!;
+		if (ch === "•" || ch === "▪" || ch === "◦" || ch === "‣" || ch === "\n") {
+			start = i + 1;
+			foundStartBoundary = true;
+			break;
+		}
+		if (isSentenceTerminatorAt(pageText, i, lineBreakOffsets)) {
+			let s = i + 1;
+			while (s < origStart && /[\s"”’)\]]/.test(pageText[s]!)) s++;
+			start = s;
+			foundStartBoundary = true;
+			break;
+		}
+		// Stop at a line break preceded by a short heading-like line (e.g. `3.1 Vision\nEine Vision...`)
+		if (lineBreakOffsets?.has(i + 1) && i + 1 <= origStart) {
+			const prevLineStart = (() => {
+				for (let k = i; k >= Math.max(0, i - 80); k--) {
+					if (lineBreakOffsets.has(k)) return k;
+				}
+				return Math.max(0, i - 80);
+			})();
+			const prevLine = pageText.slice(prevLineStart, i + 1).trim();
+			if (
+				prevLine.length > 0 &&
+				prevLine.length <= 58 &&
+				!/[,;:–—-]$/.test(prevLine) &&
+				/^(?:\d+(?:\.\d+)*\.?\s+|[A-ZÄÖÜ])/.test(prevLine) &&
+				!/[.!?]$/.test(prevLine) &&
+				/^[A-ZÄÖÜ„"'(]/.test(pageText.slice(i + 1, i + 4).trimStart())
+			) {
+				start = i + 1;
+				foundStartBoundary = true;
+				break;
+			}
+		}
+	}
+	if (!foundStartBoundary && minSearch === 0) {
+		start = 0;
+	}
+	while (start < origStart && /\s/.test(pageText[start]!)) start++;
+	// If we didn't find a clean sentence start within 240 chars, snap only to word start
+	if (!foundStartBoundary && minSearch > 0) {
+		start = origStart;
+		while (start > 0 && /[\p{L}\p{N}]/u.test(pageText[start - 1]!) && !lineBreakOffsets?.has(start)) {
+			start--;
+		}
+	}
+
+	// Walk forwards up to 280 chars to the end of the sentence
+	const maxSearch = Math.min(pageText.length, origEnd + 280);
+	let end = origEnd;
+	let foundEndBoundary = false;
+
+	// If match already ends right on a sentence terminator, keep it!
+	const lastMatchCharIdx = (() => {
+		let k = origEnd - 1;
+		while (k > origStart && /[\s"”’)\]]/.test(pageText[k]!)) k--;
+		return k;
+	})();
+	if (lastMatchCharIdx >= origStart && isSentenceTerminatorAt(pageText, lastMatchCharIdx, lineBreakOffsets)) {
+		foundEndBoundary = true;
+		end = origEnd;
+	} else {
+		for (let i = origEnd; i < maxSearch; i++) {
+			const ch = pageText[i]!;
+			if (ch === "•" || ch === "▪" || ch === "◦" || ch === "‣") {
+				end = i;
+				foundEndBoundary = true;
+				break;
+			}
+			if (isSentenceTerminatorAt(pageText, i, lineBreakOffsets)) {
+				let e = i + 1;
+				while (e < maxSearch && /["”’)\]]/.test(pageText[e]!)) e++;
+				end = e;
+				foundEndBoundary = true;
+				break;
+			}
+		}
+	}
+	if (!foundEndBoundary && maxSearch === pageText.length) {
+		end = pageText.length;
+	}
+	while (end > origEnd && /\s/.test(pageText[end - 1]!)) end--;
+	if (!foundEndBoundary && maxSearch < pageText.length) {
+		end = origEnd;
+		while (end < pageText.length && /[\p{L}\p{N}]/u.test(pageText[end]!) && !lineBreakOffsets?.has(end)) {
+			end++;
+		}
+	}
+
+	// Guard against runaway expansion (e.g. unpunctuated tables or slide diagrams)
+	if (end - start > 520 || end <= start) {
+		return match;
+	}
+
+	return {
+		...match,
+		matchIndex: start,
+		matchLength: end - start,
+	};
+}
+
 /**
  * Fallback matcher for single-page citations that have no explicit `&quote=...`:
- * takes the agent's surrounding clause/sentence and finds the tightest, highest-overlap
- * passage on the cited PDF page using distinctive content words (expanding gently to
- * sentence boundaries when concise). Rejects weak/noisy overlaps cleanly.
+ * uses page-level rarity (IDF) weighting so rare domain terms drive the match
+ * instead of repeated topic words, applies a strict internal quality threshold
+ * (returning null rather than highlighting the wrong paragraph), and expands
+ * cleanly to full sentence boundaries.
  */
 export function findBestContextPassageOnPage(
 	pageText: string,
@@ -870,7 +1137,7 @@ export function findBestContextPassageOnPage(
 
 	// Try exact/normalized/fuzzy first in case the surrounding clause contains a verbatim quote
 	const direct = findTextMatchOnPage(pageText, trimmed, options);
-	if (direct) return direct;
+	if (direct) return expandMatchToSentenceBounds(pageText, direct, options.lineBreakOffsets);
 
 	const { lineBreakOffsets } = options;
 	const qRawTokens = tokenizeWords(trimmed).map((t) => t.word);
@@ -883,19 +1150,34 @@ export function findBestContextPassageOnPage(
 
 	const pTokens = tokenizeWords(pageText, lineBreakOffsets);
 	if (pTokens.length === 0) return null;
+	const pageFreq = computePageTokenFreq(pTokens);
 
-	const maxSpan = 26;
+	// Precompute page-level IDF weight for each query content word
+	const qWeights = qContent.map((qw) => {
+		let approxFreq = 0;
+		for (const [pw, cnt] of pageFreq.entries()) {
+			if (tokensRoughlyEqual(qw, pw)) approxFreq += cnt;
+		}
+		const baseIdf = approxFreq > 0 ? 1 / Math.log2(1 + approxFreq) : 0;
+		const lenBonus = 1 + Math.min(0.45, Math.max(0, qw.length - 5) * 0.06);
+		return baseIdf * lenBonus;
+	});
+
+	const maxSpan = 24;
 	let bestScore = 0;
 	let bestStart = -1;
 	let bestEnd = -1;
+	let secondBestScore = 0;
+	let bestStartTokenIdx = -1;
 
 	for (let i = 0; i < pTokens.length; i++) {
 		const firstIdx = qContent.findIndex((qw) => tokensRoughlyEqual(qw, pTokens[i]!.word));
 		if (firstIdx === -1) continue;
 
 		const matchedSet = new Set<number>([firstIdx]);
+		let weightedSum = qWeights[firstIdx]!;
+		let rareMatches = qWeights[firstIdx]! >= 0.55 ? 1 : 0;
 		let lastMatchedIdx = i;
-		let totalMatchedLen = pTokens[i]!.word.length;
 		const limit = Math.min(pTokens.length, i + maxSpan);
 
 		for (let j = i + 1; j < limit; j++) {
@@ -903,53 +1185,53 @@ export function findBestContextPassageOnPage(
 			const qIdx = qContent.findIndex((qw, idx) => !matchedSet.has(idx) && tokensRoughlyEqual(qw, w));
 			if (qIdx !== -1) {
 				matchedSet.add(qIdx);
+				weightedSum += qWeights[qIdx]!;
+				if (qWeights[qIdx]! >= 0.55) rareMatches++;
 				lastMatchedIdx = j;
-				totalMatchedLen += w.length;
 			}
 		}
 
 		const count = matchedSet.size;
-		// Require strong signal: >= 3 distinct content words, or 2 substantial domain words (>= 12 chars combined)
-		if (count < 2 || (count === 2 && totalMatchedLen < 12)) continue;
+		// Strict internal quality gate: require rare/specific terms, not just repeated topic words
+		if (count < 2) continue;
+		if (count === 2 && (weightedSum < 1.35 || rareMatches < 1)) continue;
+		if (count >= 3 && weightedSum < 1.5) continue;
 
 		const spanLen = lastMatchedIdx - i + 1;
 		const density = count / spanLen;
-		const score = count * 1.4 + totalMatchedLen * 0.08 + density * 1.2;
+		const recall = count / Math.min(qContent.length, 8);
+		const score = weightedSum * 1.35 + recall * 0.8 + density * 0.9;
+
 		if (score > bestScore) {
+			// Track runner-up outside overlapping span to detect highly ambiguous pages
+			if (bestStartTokenIdx >= 0 && Math.abs(i - bestStartTokenIdx) > maxSpan) {
+				secondBestScore = Math.max(secondBestScore, bestScore);
+			}
 			bestScore = score;
 			bestStart = pTokens[i]!.origStart;
 			bestEnd = pTokens[lastMatchedIdx]!.origEnd;
+			bestStartTokenIdx = i;
+		} else if (bestStartTokenIdx >= 0 && Math.abs(i - bestStartTokenIdx) > maxSpan && score > secondBestScore) {
+			secondBestScore = score;
 		}
 	}
 
 	if (bestStart < 0 || bestEnd <= bestStart) return null;
-
-	// Gently expand to surrounding sentence boundaries if within ~60 chars on either side
-	let expandedStart = bestStart;
-	let expandedEnd = bestEnd;
-	const beforeChunk = pageText.slice(Math.max(0, bestStart - 70), bestStart);
-	const prevBreak = Math.max(beforeChunk.lastIndexOf(". "), beforeChunk.lastIndexOf("! "), beforeChunk.lastIndexOf("? "));
-	if (prevBreak >= 0) {
-		expandedStart = Math.max(0, bestStart - 70) + prevBreak + 2;
-	}
-	const afterChunk = pageText.slice(bestEnd, Math.min(pageText.length, bestEnd + 80));
-	const nextBreak = /[.!?](?:\s|$)/.exec(afterChunk);
-	if (nextBreak) {
-		expandedEnd = bestEnd + nextBreak.index + 1;
+	// If two distant paragraphs tied almost identically with weak overall weight, prefer clean page jump over wrong highlight
+	if (secondBestScore > 0 && bestScore < 2.2 && bestScore / secondBestScore < 1.12) {
+		return null;
 	}
 
-	// Guard against overly huge expansion
-	if (expandedEnd - expandedStart > 340) {
-		expandedStart = bestStart;
-		expandedEnd = bestEnd;
-	}
-
-	return {
-		matchIndex: expandedStart,
-		matchLength: expandedEnd - expandedStart,
-		score: Number(Math.min(0.89, bestScore / 10).toFixed(3)),
-		strategy: "fuzzy",
-	};
+	return expandMatchToSentenceBounds(
+		pageText,
+		{
+			matchIndex: bestStart,
+			matchLength: bestEnd - bestStart,
+			score: Number(Math.min(0.89, bestScore / 5).toFixed(3)),
+			strategy: "fuzzy",
+		},
+		lineBreakOffsets,
+	);
 }
 
 /**

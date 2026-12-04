@@ -217,7 +217,14 @@ export function installTranscriptObservers(opts: {
 		endPage?: number;
 		quote?: string;
 	}) => Promise<CitationHoverPreview | null>;
-	onOpenCitation: (req: { sessionId: string; file?: string; page: number; quote?: string; quoteInferred?: boolean }) => void;
+	onOpenCitation: (req: {
+		sessionId: string;
+		file?: string;
+		page: number;
+		quote?: string;
+		quoteInferred?: boolean;
+		contextHint?: string;
+	}) => void;
 	onOpenFile: (req: { sessionId: string; path: string; page?: number; quote?: string }) => void;
 }): { syncActivePills: () => void; scanNow: () => void; dispose: () => void } {
 	const citeMap = loadCiteMap();
@@ -923,12 +930,14 @@ export function installTranscriptObservers(opts: {
 		const seq = ++hoverLoadSeq;
 
 		const openAction = () => {
+			const contextHint = extractPrecedingQuote(pill, true);
 			opts.onOpenCitation({
 				sessionId,
 				file: meta.file,
 				page: meta.page,
 				quote: meta.quote,
 				...(meta.quoteInferred ? { quoteInferred: true } : {}),
+				...(contextHint ? { contextHint } : {}),
 			});
 		};
 
@@ -1024,12 +1033,14 @@ export function installTranscriptObservers(opts: {
 				event.preventDefault();
 				event.stopPropagation();
 				event.stopImmediatePropagation();
+				const contextHint = extractPrecedingQuote(citePill, true);
 				opts.onOpenCitation({
 					sessionId,
 					file: meta.file,
 					page: meta.page,
 					quote: meta.quote,
 					...(meta.quoteInferred ? { quoteInferred: true } : {}),
+					...(contextHint ? { contextHint } : {}),
 				});
 				return;
 			}

@@ -14,6 +14,7 @@ export interface PdfPanelState {
 	targetPage: number | null;
 	highlightText: string | null;
 	highlightInferred?: boolean;
+	highlightContextHint?: string;
 	highlightRequestId: number;
 	defaultDarkMode: boolean;
 }
@@ -291,6 +292,7 @@ export function PdfViewerPanel({
 					targetPage={state.targetPage}
 					highlightText={state.highlightText}
 					highlightInferred={state.highlightInferred}
+					highlightContextHint={state.highlightContextHint}
 					highlightRequestId={state.highlightRequestId}
 					defaultDarkMode={state.defaultDarkMode}
 					onClearHighlight={callbacks.onClearHighlight}
