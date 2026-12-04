@@ -1,6 +1,6 @@
 import { getDocument, type PDFDocumentProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
 import type { PluginFrontendContext } from "learnharness-plugin-api";
-import { filePathLabel, findTextMatchOnPage } from "./citations.ts";
+import { filePathLabel, findBestContextPassageOnPage, findTextMatchOnPage } from "./citations.ts";
 
 export interface PdfMetadataSummary {
 	title?: string;
@@ -199,7 +199,9 @@ export function buildPreviewParagraphs(
 
 	const trimmedQuote = quote?.trim();
 	if (trimmedQuote && rawText) {
-		const match = findTextMatchOnPage(rawText, trimmedQuote, { lineBreakOffsets });
+		const match =
+			findTextMatchOnPage(rawText, trimmedQuote, { lineBreakOffsets }) ??
+			findBestContextPassageOnPage(rawText, trimmedQuote, { lineBreakOffsets });
 		if (match) {
 			// Expand match end cleanly to end of word/sentence if close by
 			const matchStart = match.matchIndex;

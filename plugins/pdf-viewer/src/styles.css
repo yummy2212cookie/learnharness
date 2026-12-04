@@ -724,32 +724,27 @@
 	white-space: nowrap;
 }
 
-/* Citation passage highlight pulse on PDF canvas (uses Settings -> Appearance -> Accent via --lh-accent) */
+/* Citation passage highlight pulse on PDF canvas (flat, continuous annotation style using Settings -> Accent) */
 @keyframes lh-pdf-highlight-pulse {
 	0% {
-		background-color: color-mix(in oklab, var(--lh-accent, #60a5fa) 62%, transparent);
-		box-shadow: 0 0 0 3px color-mix(in oklab, var(--lh-accent, #60a5fa) 48%, transparent);
+		background-color: color-mix(in oklab, var(--lh-accent, #60a5fa) 54%, transparent);
 	}
 	60% {
-		background-color: color-mix(in oklab, var(--lh-accent, #60a5fa) 42%, transparent);
-		box-shadow: 0 0 0 1px color-mix(in oklab, var(--lh-accent, #60a5fa) 72%, transparent);
+		background-color: color-mix(in oklab, var(--lh-accent, #60a5fa) 38%, transparent);
 	}
 	100% {
-		background-color: color-mix(in oklab, var(--lh-accent, #60a5fa) 36%, transparent);
-		box-shadow: 0 0 0 1px color-mix(in oklab, var(--lh-accent, #60a5fa) 62%, transparent);
+		background-color: color-mix(in oklab, var(--lh-accent, #60a5fa) 32%, transparent);
 	}
 }
 
 .lh-pdf-highlight {
-	border-radius: 3px;
-	background-color: color-mix(in oklab, var(--lh-accent, #60a5fa) 36%, transparent);
-	box-shadow: 0 0 0 1px color-mix(in oklab, var(--lh-accent, #60a5fa) 62%, transparent);
+	border-radius: 1px;
+	background-color: color-mix(in oklab, var(--lh-accent, #60a5fa) 32%, transparent);
 	mix-blend-mode: multiply;
 }
 
 [data-pdf-color-scheme="dark"] .lh-pdf-highlight {
 	background-color: color-mix(in oklab, var(--lh-accent, #60a5fa) 34%, transparent);
-	box-shadow: 0 0 0 1px color-mix(in oklab, var(--lh-accent, #60a5fa) 75%, transparent);
 	mix-blend-mode: normal;
 }
 

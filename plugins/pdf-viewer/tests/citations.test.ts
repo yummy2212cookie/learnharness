@@ -7,7 +7,9 @@ import {
 	buildPdfCitationHref,
 	collectSessionPdfs,
 	extractSessionCitations,
+	findBestContextPassageOnPage,
 	findTextMatchOnPage,
+	mergeLineHighlightRects,
 	parsePdfCitationHref,
 	preprocessPdfCitations,
 	resolveSessionPdfPath,
@@ -135,6 +137,42 @@ describe("pdf-viewer citations & matching", () => {
 		assert.equal(citations[1]!.quote, "stack of N = 6 identical layers");
 		assert.equal(citations[2]!.page, 4);
 		assert.equal(citations[2]!.quote, "multi-head self-attention mechanism");
+	});
+
+	it("merges per-word PDF.js rects on the same visual line into continuous bars and matches paraphrased context", () => {
+		// 4 separate justified word boxes on line 1 + 2 boxes on line 2 + 1 box in a second column
+		const merged = mergeLineHighlightRects([
+			{ pageNumber: 12, left: 70, top: 584, width: 28, height: 11 },
+			{ pageNumber: 12, left: 103, top: 584, width: 34, height: 11 },
+			{ pageNumber: 12, left: 144, top: 584.2, width: 52, height: 11 },
+			{ pageNumber: 12, left: 202, top: 584, width: 24, height: 11 },
+			// Next line
+			{ pageNumber: 12, left: 70, top: 600, width: 45, height: 11 },
+			{ pageNumber: 12, left: 121, top: 600, width: 50, height: 11 },
+			// Far-right second column on line 1 (gap > 2.2 * height)
+			{ pageNumber: 12, left: 320, top: 584, width: 40, height: 11 },
+		]);
+		assert.equal(merged.length, 3);
+		// Line 1 merged continuously from left=70 to right=226 (width=156)
+		assert.equal(merged[0]!.left, 70);
+		assert.equal(merged[0]!.width, 156);
+		// Far-right column stayed separate
+		assert.equal(merged[1]!.left, 320);
+		// Line 2 merged continuously from left=70 to right=171 (width=101)
+		assert.equal(merged[2]!.left, 70);
+		assert.equal(merged[2]!.width, 101);
+
+		const pageText =
+			"Jedes Unternehmen hat eine Vision. Eine Vision beschreibt den künftigen Zustand des Unternehmens, zunächst ohne Rücksicht darauf. " +
+			"Die Mission hingegen beschreibt den operativen Weg in Richtung der Unternehmensvision.";
+		const ctxMatch = findBestContextPassageOnPage(
+			pageText,
+			"Laut Skript geht es bei der Mission um den operativen Weg zur Unternehmensvision",
+		);
+		assert.ok(ctxMatch);
+		const matchedSlice = pageText.slice(ctxMatch.matchIndex, ctxMatch.matchIndex + ctxMatch.matchLength);
+		assert.ok(matchedSlice.includes("operativen Weg"));
+		assert.equal(findBestContextPassageOnPage(pageText, "Quantenmechanik und Supraleitung im Labor"), null);
 	});
 });
 

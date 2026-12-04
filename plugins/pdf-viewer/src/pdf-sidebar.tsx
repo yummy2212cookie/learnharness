@@ -8,7 +8,7 @@ import {
 	type SearchResult,
 } from "@anaralabs/lector";
 import { ChevronDownIcon, ChevronRightIcon, Loader2Icon, SearchIcon, XIcon } from "lucide-react";
-import { splitSearchSnippet } from "./citations.ts";
+import { mergeLineHighlightRects, splitSearchSnippet } from "./citations.ts";
 
 export type PdfSidebarTab = "outline" | "pages";
 
@@ -380,7 +380,8 @@ export function PdfSidebar({
 		async (result: SearchResult) => {
 			try {
 				const pageProxy = await loadPdfPageProxy(result.pageNumber);
-				const rects = await calculateHighlightRects(pageProxy, result);
+				const rawRects = await calculateHighlightRects(pageProxy, result);
+				const rects = mergeLineHighlightRects(rawRects);
 				if (rects.length > 0) {
 					jumpToHighlightRects(rects, "pixels", "center");
 					onPulse();

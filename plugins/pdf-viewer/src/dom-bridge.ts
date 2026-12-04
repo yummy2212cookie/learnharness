@@ -262,37 +262,78 @@ export function installTranscriptObservers(opts: {
 		return null;
 	};
 
-	/** If the agent wrote a direct quote immediately before a citation pill without
-	 *  embedding `&quote=...` in the href, recover that verbatim quoted passage so
-	 *  clicking the citation still highlights it inside the PDF. */
-	const extractPrecedingQuote = (el: HTMLElement): string | undefined => {
+	/** Recover a preceding verbatim quote (including from a previous table cell or blockquote)
+	 *  or, for single-page citations when `allowContextFallback` is true, the immediately
+	 *  preceding sentence/clause so clicking a single-page citation still highlights the passage. */
+	const extractPrecedingQuote = (el: HTMLElement, allowContextFallback = false): string | undefined => {
 		try {
+			const matchQuotedSpan = (text: string): string | undefined => {
+				const quoteRe = /(?:["“]([^"”]{8,260})["”]|„([^“”]{8,260})[“”]|«([^»]{8,260})»)(?:\s*[.,;:!?()[\]]*\s*)$/;
+				const m = quoteRe.exec(text.slice(-340));
+				const extracted = (m?.[1] ?? m?.[2] ?? m?.[3] ?? "").trim();
+				if (extracted && extracted.split(/\s+/).length >= 2) return extracted;
+				// Also catch a quoted span anywhere inside a short table cell
+				const anyQuoteRe = /(?:["“]([^"”]{12,260})["”]|„([^“”]{12,260})[“”]|«([^»]{12,260})»)/;
+				if (text.length <= 360) {
+					const m2 = anyQuoteRe.exec(text);
+					const ex2 = (m2?.[1] ?? m2?.[2] ?? m2?.[3] ?? "").trim();
+					if (ex2 && ex2.split(/\s+/).length >= 3) return ex2;
+				}
+				return undefined;
+			};
+
 			const block = el.closest("p, li, blockquote, td");
+			let before = "";
 			if (block) {
 				const range = document.createRange();
 				range.setStart(block, 0);
 				range.setEndBefore(el);
-				const before = range.toString().replace(/\s+/g, " ").trimEnd();
-				// Match a quoted span ending within ~32 chars before the citation pill
-				const quoteRe = /(?:["“]([^"”]{8,260})["”]|„([^“”]{8,260})[“”]|«([^»]{8,260})»)(?:\s*[.,;:!?()[\]]*\s*)$/;
-				const m = quoteRe.exec(before.slice(-340));
-				const extracted = (m?.[1] ?? m?.[2] ?? m?.[3] ?? "").trim();
-				if (extracted && extracted.split(/\s+/).length >= 2) {
-					return extracted;
-				}
-				// If pill is inside a blockquote (e.g. `> Direct quote... [file.pdf, p. 4]`), use the blockquote prose before it
+				before = range.toString().replace(/\s+/g, " ").trim();
+
+				const quoted = matchQuotedSpan(before);
+				if (quoted) return quoted;
+
 				if (block.tagName === "BLOCKQUOTE" && before.length >= 12 && before.length <= 300) {
 					const cleaned = before.replace(/^["“„«]+|["”»]+$/g, "").trim();
 					if (cleaned.split(/\s+/).length >= 3) return cleaned;
 				}
+
+				// Table row pattern: `| 3.1 Vision | „Eine Vision beschreibt...“ | [S. 12] |`
+				if (block.tagName === "TD") {
+					const prevCell = block.previousElementSibling;
+					if (prevCell && prevCell.tagName === "TD") {
+						const cellText = (prevCell.textContent ?? "").replace(/\s+/g, " ").trim();
+						const cellQuoted = matchQuotedSpan(cellText);
+						if (cellQuoted) return cellQuoted;
+						if (allowContextFallback && cellText.length >= 14) {
+							return cellText.slice(0, 240);
+						}
+					}
+				}
 			}
-			// Also check if the immediately preceding sibling element is a <blockquote>
+
+			// Check if the immediately preceding sibling element is a <blockquote>
 			const blockHost = el.closest("p, li, div");
 			const prev = blockHost?.previousElementSibling;
 			if (prev && prev.tagName === "BLOCKQUOTE") {
 				const bqText = (prev.textContent ?? "").replace(/\s+/g, " ").trim().replace(/^["“„«]+|["”»]+$/g, "").trim();
 				if (bqText.length >= 12 && bqText.length <= 300 && bqText.split(/\s+/).length >= 3) {
 					return bqText;
+				}
+			}
+
+			// Single-page context clause fallback: take the immediately preceding sentence/clause
+			if (allowContextFallback && before.length >= 14) {
+				const stripped = before
+					.replace(/\s*\(\s*(?:vgl\.|siehe|see|cf\.)?\s*$/i, "")
+					.replace(/[\s([,:;—–-]+$/, "")
+					.trim();
+				// Take the last sentence (after `. `, `! `, `? `, or `; `)
+				const tail = stripped.slice(-240);
+				const splitIdx = Math.max(tail.lastIndexOf(". "), tail.lastIndexOf("! "), tail.lastIndexOf("? "));
+				const clause = (splitIdx >= 0 && tail.length - splitIdx > 22 ? tail.slice(splitIdx + 2) : tail).trim();
+				if (clause.length >= 14 && clause.split(/\s+/).length >= 3) {
+					return clause;
 				}
 			}
 		} catch {
@@ -523,18 +564,20 @@ export function installTranscriptObservers(opts: {
 		if (document.querySelector('[data-testid="stop-button"], [aria-label="Stop generating"]')) return;
 
 		const containers = document.querySelectorAll<HTMLElement>(
-			'.lh-source-passage :is(p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th), [data-testid="side-helper-message"] :is(p, li, h1, h2, h3, h4, h5, h6, blockquote)',
+			'.lh-source-passage :is(p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th), [data-testid="side-helper-message"] :is(p, li, h1, h2, h3, h4, h5, h6, blockquote), .lh-prose :is(p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th)',
 		);
 		// Match:
 		// 1. Raw unescaped `[label](#pdf-cite?...)`
 		// 2. Parenthetical `(p. 13)`, `(page 72-73)`, `(S. 13)`, `(file.pdf, p. 13)`, `(vgl. S. 13 f.)`
 		// 3. Square-bracketed `[page 72-73]`, `[p. 13]`, `[S. 13-14]`, `[file.pdf, page 72-73]` (not followed by `(`)
+		// 4. Unbracketed inline page references: `p. 5`, `pp. 5–6`, `page 12`, `pages 12-14`, `S. 13`, `Seite 13`, `PDF-S. 12–14`, `Skriptseiten 13–15`
 		const combinedRe =
-			/\[([^\]]+)\]\((#pdf-cite\?[^)\r\n]+)\)|\((?:(?:vgl\.|siehe|see|cf\.)\s+)?([^()\r\n]*?\.pdf\s*,\s*)?(?:pp?\.|pages?|S\.|Seiten?|pág(?:s)?\.)\s*(\d{1,5})(?:\s*[–-]\s*(\d{1,5}))?(?:\s*ff?\.)?\)|\[(?:(?:vgl\.|siehe|see|cf\.)\s+)?([^[\]\r\n]*?\.pdf\s*,\s*)?(?:pp?\.|pages?|S\.|Seiten?|pág(?:s)?\.)\s*(\d{1,5})(?:\s*[–-]\s*(\d{1,5}))?(?:\s*ff?\.)?\](?!\()/gi;
+			/\[([^\]]+)\]\((#pdf-cite\?[^)\r\n]+)\)|\((?:(?:vgl\.|siehe|see|cf\.)\s+)?([^()\r\n]*?\.pdf\s*,\s*)?(?:PDF-S\.|Skriptseiten?|pp?\.|pages?|S\.|Seiten?|pág(?:s)?\.)\s*(\d{1,5})(?:\s*[–-]\s*(\d{1,5}))?(?:\s*ff?\.)?\)|\[(?:(?:vgl\.|siehe|see|cf\.)\s+)?([^[\]\r\n]*?\.pdf\s*,\s*)?(?:PDF-S\.|Skriptseiten?|pp?\.|pages?|S\.|Seiten?|pág(?:s)?\.)\s*(\d{1,5})(?:\s*[–-]\s*(\d{1,5}))?(?:\s*ff?\.)?\](?!\()|(?<![A-Za-z0-9ÄÖÜäöüß])(?:(PDF-S\.|Skriptseiten?|Seiten?|pages?|pp?\.|S\.)\s*(\d{1,5})(?:\s*[–-]\s*(\d{1,5}))?(?:\s*ff?\.)?)(?![A-Za-z0-9ÄÖÜäöüß])/gi;
 		const quickCheckRe =
-			/(?:[([]\s*(?:(?:vgl\.|siehe|see|cf\.)\s+)?(?:[^()[\]\r\n]*?\.pdf\s*,\s*)?(?:pp?\.|pages?|S\.|Seiten?|pág(?:s)?\.)\s*\d)/i;
+			/(?:PDF-S\.|Skriptseiten?|Seiten?|pages?|pp?\.|S\.|pág(?:s)?\.)\s*\d/i;
 
 		for (const container of containers) {
+			if (container.closest(".is-user, [contenteditable='true']")) continue;
 			if (container.dataset.lhpvTextScanned === container.textContent) continue;
 			const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
 			const textNodes: Text[] = [];
@@ -588,6 +631,20 @@ export function installTranscriptObservers(opts: {
 						const fileRaw = fileMatch?.replace(/,\s*$/, "").trim();
 						label = fullMatch.slice(1, -1).trim();
 						meta = { ...(fileRaw ? { file: fileRaw } : {}), page, ...(endPage ? { endPage } : {}) };
+					} else if (match[10]) {
+						// Unbracketed inline page reference (e.g. `page 12`, `S. 13`, `PDF-S. 12–14`, `Seite 13`)
+						const prefixBefore = raw.slice(Math.max(0, start - 20), start);
+						// Skip explicit printed-page parentheticals like `(gedruckte Seiten 6–8)` / `(printed p. 6)`
+						if (/(?:gedruckt(?:e|en)?|printed|book)\s*$/i.test(prefixBefore)) continue;
+						const marker = match[9] ?? "";
+						// Require uppercase `S.` or lowercase `p.`/`pp.` (skip stray lowercase `s. 1` unless preceded by whitespace/start)
+						if (marker === "s." && start > 0 && !/[\s([]/.test(raw[start - 1]!)) continue;
+						const page = Number.parseInt(match[10], 10);
+						if (!Number.isFinite(page) || page < 1) continue;
+						const endParsed = match[11] ? Number.parseInt(match[11], 10) : undefined;
+						const endPage = endParsed !== undefined && Number.isFinite(endParsed) && endParsed > page ? endParsed : undefined;
+						label = fullMatch.trim();
+						meta = { page, ...(endPage ? { endPage } : {}) };
 					} else {
 						continue;
 					}
@@ -842,7 +899,10 @@ export function installTranscriptObservers(opts: {
 					};
 					metaByEl.set(citePill, meta);
 				} else if (!meta.quote) {
-					const inferred = extractPrecedingQuote(citePill);
+					// For single-page citations without an explicit &quote=..., also infer from the preceding sentence/cell.
+					// For page ranges (endPage > page), skip broad guessing so range jumps stay clean.
+					const isSinglePage = !(meta.endPage && meta.endPage > meta.page);
+					const inferred = extractPrecedingQuote(citePill, isSinglePage);
 					if (inferred) {
 						meta = { ...meta, quote: inferred, quoteInferred: true };
 						metaByEl.set(citePill, meta);

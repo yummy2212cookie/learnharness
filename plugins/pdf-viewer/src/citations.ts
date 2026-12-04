@@ -732,9 +732,10 @@ export function findTextMatchOnPage(
 
 		for (let i = 0; i < pTokens.length; i++) {
 			const startWord = pTokens[i]!.word;
-			if (!qTokens.some((qt) => tokensRoughlyEqual(qt, startWord))) continue;
-			// Ordered greedy subsequence scan from token i within maxWindow
-			let qi = 0;
+			const firstQIdx = qTokens.findIndex((qt) => tokensRoughlyEqual(qt, startWord));
+			if (firstQIdx === -1) continue;
+			// Ordered greedy subsequence scan starting from `firstQIdx` so slight prefix drift still matches
+			let qi = firstQIdx;
 			let matched = 0;
 			let lastMatchedIdx = i;
 			const limit = Math.min(pTokens.length, i + maxWindow);
@@ -742,7 +743,7 @@ export function findTextMatchOnPage(
 				const w = pTokens[j]!.word;
 				// Advance qi to find w within a small lookahead
 				let foundAt = -1;
-				for (let k = qi; k < Math.min(qTokens.length, qi + 3); k++) {
+				for (let k = qi; k < Math.min(qTokens.length, qi + 4); k++) {
 					if (tokensRoughlyEqual(qTokens[k]!, w)) {
 						foundAt = k;
 						break;
@@ -758,7 +759,7 @@ export function findTextMatchOnPage(
 			const spanLen = lastMatchedIdx - i + 1;
 			const density = matched / spanLen;
 			const score = recall * 0.75 + density * 0.25;
-			if (recall >= 0.55 && matched >= 2 && score > bestScore) {
+			if (recall >= 0.5 && matched >= 2 && score > bestScore) {
 				bestScore = score;
 				bestStart = pTokens[i]!.origStart;
 				bestEnd = pTokens[lastMatchedIdx]!.origEnd;
@@ -851,6 +852,159 @@ export function findTextMatchOnPage(
 	}
 
 	return null;
+}
+
+/**
+ * Fallback matcher for single-page citations that have no explicit `&quote=...`:
+ * takes the agent's surrounding clause/sentence and finds the tightest, highest-overlap
+ * passage on the cited PDF page using distinctive content words (expanding gently to
+ * sentence boundaries when concise). Rejects weak/noisy overlaps cleanly.
+ */
+export function findBestContextPassageOnPage(
+	pageText: string,
+	contextClause: string,
+	options: FindTextMatchOptions = {},
+): PdfTextMatch | null {
+	const trimmed = contextClause.trim();
+	if (!pageText || trimmed.length < 10) return null;
+
+	// Try exact/normalized/fuzzy first in case the surrounding clause contains a verbatim quote
+	const direct = findTextMatchOnPage(pageText, trimmed, options);
+	if (direct) return direct;
+
+	const { lineBreakOffsets } = options;
+	const qRawTokens = tokenizeWords(trimmed).map((t) => t.word);
+	const qContent: string[] = [];
+	for (const tok of qRawTokens) {
+		if (tok.length < 4 || CITATION_STOPWORDS.has(tok)) continue;
+		if (!qContent.some((e) => tokensRoughlyEqual(e, tok))) qContent.push(tok);
+	}
+	if (qContent.length < 2) return null;
+
+	const pTokens = tokenizeWords(pageText, lineBreakOffsets);
+	if (pTokens.length === 0) return null;
+
+	const maxSpan = 26;
+	let bestScore = 0;
+	let bestStart = -1;
+	let bestEnd = -1;
+
+	for (let i = 0; i < pTokens.length; i++) {
+		const firstIdx = qContent.findIndex((qw) => tokensRoughlyEqual(qw, pTokens[i]!.word));
+		if (firstIdx === -1) continue;
+
+		const matchedSet = new Set<number>([firstIdx]);
+		let lastMatchedIdx = i;
+		let totalMatchedLen = pTokens[i]!.word.length;
+		const limit = Math.min(pTokens.length, i + maxSpan);
+
+		for (let j = i + 1; j < limit; j++) {
+			const w = pTokens[j]!.word;
+			const qIdx = qContent.findIndex((qw, idx) => !matchedSet.has(idx) && tokensRoughlyEqual(qw, w));
+			if (qIdx !== -1) {
+				matchedSet.add(qIdx);
+				lastMatchedIdx = j;
+				totalMatchedLen += w.length;
+			}
+		}
+
+		const count = matchedSet.size;
+		// Require strong signal: >= 3 distinct content words, or 2 substantial domain words (>= 12 chars combined)
+		if (count < 2 || (count === 2 && totalMatchedLen < 12)) continue;
+
+		const spanLen = lastMatchedIdx - i + 1;
+		const density = count / spanLen;
+		const score = count * 1.4 + totalMatchedLen * 0.08 + density * 1.2;
+		if (score > bestScore) {
+			bestScore = score;
+			bestStart = pTokens[i]!.origStart;
+			bestEnd = pTokens[lastMatchedIdx]!.origEnd;
+		}
+	}
+
+	if (bestStart < 0 || bestEnd <= bestStart) return null;
+
+	// Gently expand to surrounding sentence boundaries if within ~60 chars on either side
+	let expandedStart = bestStart;
+	let expandedEnd = bestEnd;
+	const beforeChunk = pageText.slice(Math.max(0, bestStart - 70), bestStart);
+	const prevBreak = Math.max(beforeChunk.lastIndexOf(". "), beforeChunk.lastIndexOf("! "), beforeChunk.lastIndexOf("? "));
+	if (prevBreak >= 0) {
+		expandedStart = Math.max(0, bestStart - 70) + prevBreak + 2;
+	}
+	const afterChunk = pageText.slice(bestEnd, Math.min(pageText.length, bestEnd + 80));
+	const nextBreak = /[.!?](?:\s|$)/.exec(afterChunk);
+	if (nextBreak) {
+		expandedEnd = bestEnd + nextBreak.index + 1;
+	}
+
+	// Guard against overly huge expansion
+	if (expandedEnd - expandedStart > 340) {
+		expandedStart = bestStart;
+		expandedEnd = bestEnd;
+	}
+
+	return {
+		matchIndex: expandedStart,
+		matchLength: expandedEnd - expandedStart,
+		score: Number(Math.min(0.89, bestScore / 10).toFixed(3)),
+		strategy: "fuzzy",
+	};
+}
+
+/**
+ * Merge fragmented per-word highlight rectangles on the same visual line into
+ * smooth, continuous annotation-style highlight bars (bridging justified word
+ * spacing while preserving separate lines and multi-column gutters).
+ */
+export function mergeLineHighlightRects<
+	T extends { pageNumber: number; left: number; top: number; width: number; height: number },
+>(rects: readonly T[]): T[] {
+	if (rects.length === 0) return [];
+	const sorted = [...rects].sort((a, b) => {
+		if (a.pageNumber !== b.pageNumber) return a.pageNumber - b.pageNumber;
+		const sameLineTol = Math.max(a.height, b.height, 8) * 0.55;
+		if (Math.abs(a.top - b.top) <= sameLineTol) return a.left - b.left;
+		return a.top - b.top;
+	});
+
+	const merged: T[] = [];
+	for (const rect of sorted) {
+		if (rect.width <= 0 || rect.height <= 0) continue;
+		const prev = merged[merged.length - 1];
+		if (prev && prev.pageNumber === rect.pageNumber) {
+			const prevBottom = prev.top + prev.height;
+			const curBottom = rect.top + rect.height;
+			const overlapY = Math.min(prevBottom, curBottom) - Math.max(prev.top, rect.top);
+			const minH = Math.min(prev.height, rect.height);
+			const maxH = Math.max(prev.height, rect.height);
+			const sameLine = overlapY >= minH * 0.45 || Math.abs(prev.top - rect.top) <= maxH * 0.55;
+			const gapX = rect.left - (prev.left + prev.width);
+			// Bridge justified word spaces (up to ~2.2x line height) without jumping across two-column gutters
+			if (sameLine && gapX <= maxH * 2.2 && gapX >= -prev.width) {
+				const newLeft = Math.min(prev.left, rect.left);
+				const newRight = Math.max(prev.left + prev.width, rect.left + rect.width);
+				const newTop = Math.min(prev.top, rect.top);
+				const newBottom = Math.max(prevBottom, curBottom);
+				merged[merged.length - 1] = {
+					...prev,
+					left: newLeft,
+					top: newTop,
+					width: newRight - newLeft,
+					height: newBottom - newTop,
+				};
+				continue;
+			}
+		}
+		merged.push({ ...rect });
+	}
+
+	// Add subtle 1px vertical padding so glyphs sit cleanly inside the continuous annotation bar
+	return merged.map((r) => ({
+		...r,
+		top: Math.max(0, r.top - 1),
+		height: r.height + 2,
+	}));
 }
 
 export interface ExtractedSessionCitation {

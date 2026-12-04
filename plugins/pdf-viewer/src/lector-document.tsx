@@ -40,7 +40,12 @@ import {
 	savePdfAnnotations,
 	type PdfHighlightColorPreset,
 } from "./annotations-storage.ts";
-import { filePathLabel, findTextMatchOnPage } from "./citations.ts";
+import {
+	filePathLabel,
+	findBestContextPassageOnPage,
+	findTextMatchOnPage,
+	mergeLineHighlightRects,
+} from "./citations.ts";
 import { useDismissOnOutsideClick } from "./dismiss.ts";
 import { annotatedFileName, buildAnnotatedPdfBytes, triggerPdfDownload } from "./pdf-export.ts";
 import { PdfSidebar } from "./pdf-sidebar.tsx";
@@ -608,7 +613,8 @@ function CitationHighlightController({
 	onPulse: () => void;
 }) {
 	const virtualizer = usePdf((s) => s.virtualizer);
-	const totalPages = usePdf((s) => s.pdfDocumentProxy.numPages);
+	const pdfDocumentProxy = usePdf((s) => s.pdfDocumentProxy);
+	const totalPages = pdfDocumentProxy.numPages;
 	const loadPdfPageProxy = usePdf((s) => s.loadPdfPageProxy);
 	const setHighlight = usePdf((s) => s.setHighlight);
 	const { jumpToPage, jumpToHighlightRects, scrollToHighlightRects } = usePdfJump();
@@ -686,7 +692,7 @@ function CitationHighlightController({
 		window.addEventListener("pointerdown", markUserScroll, { passive: true, capture: true });
 		cbRef.current.onStatusChange({ kind: "searching", page: clampedPage });
 
-		const tryMatchOnPage = async (pageNum: number) => {
+		const tryMatchOnPage = async (pageNum: number, allowContextFallback: boolean) => {
 			const pageProxy = await cbRef.current.loadPdfPageProxy(pageNum);
 			if (abort.signal.aborted) return null;
 			const { rawText, lineBreakOffsets } = await extractPageRawText(
@@ -694,7 +700,9 @@ function CitationHighlightController({
 				abort.signal,
 			);
 			if (abort.signal.aborted) return null;
-			const match = findTextMatchOnPage(rawText, query, { lineBreakOffsets });
+			const match =
+				findTextMatchOnPage(rawText, query, { lineBreakOffsets }) ??
+				(allowContextFallback ? findBestContextPassageOnPage(rawText, query, { lineBreakOffsets }) : null);
 			return { pageNum, pageProxy, rawText, match };
 		};
 
@@ -726,10 +734,10 @@ function CitationHighlightController({
 
 		void (async () => {
 			try {
-				let found = await tryMatchOnPage(clampedPage);
+				let found = await tryMatchOnPage(clampedPage, Boolean(highlightInferred));
 				if (abort.signal.aborted) return;
 
-				// If not found on the cited page, check nearby pages (±1, ±2) and any printed-vs-PDF page offset
+				// If not found on the cited page, check PDF page labels, nearby pages (±1, ±2), and printed-vs-PDF page offset
 				if (!found?.match) {
 					const candidates: number[] = [];
 					const pushCandidate = (p: number) => {
@@ -737,6 +745,17 @@ function CitationHighlightController({
 							candidates.push(p);
 						}
 					};
+					// Check PDF embedded page labels (e.g. printed page "12" mapped to PDF index 18)
+					try {
+						const labels = await (pdfDocumentProxy as unknown as { getPageLabels?: () => Promise<string[] | null> }).getPageLabels?.();
+						if (Array.isArray(labels)) {
+							const targetLabel = String(clampedPage);
+							const labelIdx = labels.findIndex((l) => l && l.trim() === targetLabel);
+							if (labelIdx >= 0) pushCandidate(labelIdx + 1);
+						}
+					} catch {
+						// ignore missing page labels
+					}
 					pushCandidate(clampedPage + 1);
 					pushCandidate(clampedPage - 1);
 					const offset = found ? inferPrintedPageOffset(found.rawText, clampedPage) : null;
@@ -749,7 +768,7 @@ function CitationHighlightController({
 					pushCandidate(clampedPage - 2);
 
 					for (const candidatePage of candidates) {
-						const attempt = await tryMatchOnPage(candidatePage);
+						const attempt = await tryMatchOnPage(candidatePage, false);
 						if (abort.signal.aborted) return;
 						if (attempt?.match) {
 							found = attempt;
@@ -766,7 +785,7 @@ function CitationHighlightController({
 					return;
 				}
 
-				const rects = await calculateHighlightRects(found.pageProxy, {
+				const rawRects = await calculateHighlightRects(found.pageProxy, {
 					pageNumber: found.pageNum,
 					text: found.rawText,
 					matchIndex: found.match.matchIndex,
@@ -774,6 +793,9 @@ function CitationHighlightController({
 					searchText: query,
 				});
 				if (abort.signal.aborted) return;
+
+				// Merge per-word PDF.js rects on the same visual line into smooth continuous annotation bars
+				const rects = mergeLineHighlightRects(rawRects);
 
 				if (rects.length > 0) {
 					lastHandledRef.current = highlightRequestId;
