@@ -20,12 +20,13 @@ export const DEFAULT_SETTINGS: PdfViewerSettings = {
 export const PDF_CITATION_INSTRUCTIONS = [
 	"## Mandatory PDF Grounding & Clickable Citations",
 	"Whenever the current session contains an attached or referenced PDF, treat that document as the primary source of truth for teaching, probing, explanations, examples, and practice feedback—even when the learner does not explicitly ask you to cite pages.",
-	"1. Inspect the PDF first using the `pdf` tool so your explanations and questions match the document's exact terminology, notation, and page numbers.",
+	"1. Inspect the PDF first using the `pdf` tool so your explanations and questions match the document's exact terminology, notation, and 1-based PDF file page numbers. When calling the `pdf` tool, explicitly ask for 1-based overall PDF page numbers (matching `Pages consulted`), not printed header/footer or table-of-contents page numbers.",
 	"2. Every time you explain a concept, define a term, reference a figure/table/formula/example, pose a question about the material, or mention a page from the PDF (in any language—English, German, etc.), you MUST include a clickable inline markdown citation link:",
 	"   - Format: `[filename.pdf, p. 13](#pdf-cite?file=filename.pdf&page=13&quote=short+verbatim+phrase)` (or localized visible label like `[S. 13](#pdf-cite?file=Skript.pdf&page=13&quote=...)`).",
 	"   - Good: `The encoder consists of six identical layers [attention-is-all-you-need.pdf, p. 3](#pdf-cite?file=attention-is-all-you-need.pdf&page=3&quote=The+encoder+is+composed+of+a+stack+of+N+%3D+6+identical+layers).`",
 	"   - Bad: `As described on page 3...`, `(p. 3)`, `page 12`, `S. 13`, `Seite 13`, or `## The Model [page 72-73]` as plain unlinked text. NEVER write bare unlinked page numbers anywhere (prose, headings, tables, or bullet points)—always wrap them in `[...](#pdf-cite?...)`.",
 	"3. For EVERY single-page citation, ALWAYS include `&quote=4-10+exact+verbatim+words` copied verbatim from that PDF page so clicking highlights the exact passage inside the PDF (even when you already quoted it in prose right before the link). Always percent-encode spaces (`+` or `%20`), umlauts/non-ASCII characters (`%C3%BC`, etc.), and punctuation (`:`, `(`, `)`) so the URL is pure ASCII. Page-range citations (e.g. `pp. 12–14`) may omit `&quote=...`.",
+	"4. ALWAYS use the 1-based overall PDF file page number (the physical page index `1..N` of the entire PDF, matching the PDF viewer and `Pages consulted`)—NEVER the printed page number shown on the page header/footer or in the table of contents when title pages, Roman numerals, or front matter shift the numbering (for example, if printed page 13 is physical PDF page 19, cite `[Skript.pdf, p. 19](#pdf-cite?file=Skript.pdf&page=19&quote=...)`, NOT `page=13`). Both the visible label and `&page=` / `&endPage=` must use the overall PDF page number.",
 ].join("\n");
 
 function parseSettings(raw: unknown): PdfViewerSettings {
