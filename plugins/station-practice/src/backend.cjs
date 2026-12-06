@@ -379,7 +379,6 @@ function activate(ctx) {
       throw new Error('chatId and stationId are required.');
     }
     store.setStationRestored(chatId, stationId, true);
-    ctx.events.emit('mappings-updated', { chatId });
     return loadSessionPlan(chatId);
   });
 
@@ -389,7 +388,6 @@ function activate(ctx) {
       throw new Error('chatId and stationId are required.');
     }
     store.setStationRestored(chatId, stationId, false);
-    ctx.events.emit('mappings-updated', { chatId });
     return loadSessionPlan(chatId);
   });
 

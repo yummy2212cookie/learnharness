@@ -321,6 +321,34 @@ export function activate(ctx) {
         }
       }
 
+      function applyUpdatedPlanInPlace(updated) {
+        const prevScroll = main.scrollTop;
+        state.plan = updated;
+        const entry = state.sessions.find((s) => s.id === updated.chatId);
+        if (entry && updated.stats) {
+          entry.stats = updated.stats;
+        }
+        renderSessionList();
+        renderMain();
+        main.scrollTop = prevScroll;
+      }
+
+      async function silentRefresh() {
+        try {
+          const data = await ctx.call('getSessions');
+          if (disposed || signal.aborted) return;
+          state.sessions = data.sessions || [];
+          state.settings = data.settings || state.settings;
+          renderSessionList();
+          if (state.selectedChatId) {
+            const updated = await ctx.call('getSessionPlan', { chatId: state.selectedChatId });
+            if (disposed || signal.aborted) return;
+            applyUpdatedPlanInPlace(updated);
+          }
+        } catch {
+          // ignore transient background refresh errors
+        }
+      }
       function applyPinOrder(pinnedIds) {
         const pinSet = new Set(pinnedIds || []);
         for (const s of state.sessions) {
@@ -515,8 +543,7 @@ export function activate(ctx) {
                     chatId: plan.chatId,
                     stationId: station.id,
                   });
-                  state.plan = updated;
-                  render();
+                  applyUpdatedPlanInPlace(updated);
                 } catch {
                   // ignore
                 }
@@ -819,8 +846,7 @@ export function activate(ctx) {
                   chatId: plan.chatId,
                   stationId: hs.id,
                 });
-                state.plan = updated;
-                render();
+                applyUpdatedPlanInPlace(updated);
               } catch {
                 // ignore
               }
@@ -843,7 +869,7 @@ export function activate(ctx) {
           return;
         }
         if (event.topic === 'data-changed' || event.topic === 'mappings-updated') {
-          loadSessions(true);
+          silentRefresh();
         }
       });
 
