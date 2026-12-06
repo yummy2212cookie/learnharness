@@ -51,12 +51,19 @@ function openStore(dataDirectory) {
 
   function ensureSession(data, chatId) {
     if (!data.sessions[chatId]) {
-      data.sessions[chatId] = { aiMappings: {}, manualOverrides: {}, aiAttempted: [], stationLaunches: {} };
+      data.sessions[chatId] = {
+        aiMappings: {},
+        manualOverrides: {},
+        aiAttempted: [],
+        planSignature: '',
+        stationLaunches: {},
+      };
     }
     const s = data.sessions[chatId];
     if (!s.aiMappings) s.aiMappings = {};
     if (!s.manualOverrides) s.manualOverrides = {};
     if (!Array.isArray(s.aiAttempted)) s.aiAttempted = [];
+    if (typeof s.planSignature !== 'string') s.planSignature = '';
     if (!s.stationLaunches) s.stationLaunches = {};
     return s;
   }
@@ -68,8 +75,49 @@ function openStore(dataDirectory) {
       aiMappings: s && typeof s.aiMappings === 'object' ? s.aiMappings : {},
       manualOverrides: s && typeof s.manualOverrides === 'object' ? s.manualOverrides : {},
       aiAttempted: s && Array.isArray(s.aiAttempted) ? s.aiAttempted : [],
+      planSignature: s && typeof s.planSignature === 'string' ? s.planSignature : '',
       stationLaunches: s && typeof s.stationLaunches === 'object' ? s.stationLaunches : {},
     };
+  }
+
+  /**
+   * Reconcile saved plugin state when a teaching session's learning plan changes
+   * (e.g. a station was split into two, renamed, added, or removed via plan_init).
+   * - Resets `aiAttempted` so newly unmapped/split nodes are automatically re-classified.
+   * - Prunes deleted station IDs from `aiMappings`, `manualOverrides`, and `stationLaunches`.
+   */
+  function syncPlanSignature(chatId, planSignature, validStationIds) {
+    const data = read();
+    const s = data.sessions[chatId];
+    if (!s) return getSessionState(chatId);
+    if (s.planSignature === planSignature) return getSessionState(chatId);
+
+    const valid = new Set(validStationIds);
+    const nextAi = {};
+    for (const [nodeId, ids] of Object.entries(s.aiMappings || {})) {
+      const kept = Array.isArray(ids) ? ids.filter((id) => valid.has(id)) : [];
+      if (kept.length > 0) nextAi[nodeId] = kept;
+    }
+    const nextManual = {};
+    for (const [nodeId, entry] of Object.entries(s.manualOverrides || {})) {
+      const kept = entry && Array.isArray(entry.stationIds) ? entry.stationIds.filter((id) => valid.has(id)) : [];
+      // Preserve explicit empty overrides only if they were already empty; if old station IDs disappeared, let the node be re-mapped.
+      if (kept.length > 0 || (entry && Array.isArray(entry.stationIds) && entry.stationIds.length === 0)) {
+        nextManual[nodeId] = { ...entry, stationIds: kept };
+      }
+    }
+    const nextLaunches = {};
+    for (const [stationId, launch] of Object.entries(s.stationLaunches || {})) {
+      if (valid.has(stationId)) nextLaunches[stationId] = launch;
+    }
+
+    s.aiMappings = nextAi;
+    s.manualOverrides = nextManual;
+    s.stationLaunches = nextLaunches;
+    s.aiAttempted = [];
+    s.planSignature = planSignature;
+    write(data);
+    return getSessionState(chatId);
   }
 
   function setManualOverride(chatId, nodeId, stationIds) {
@@ -91,7 +139,7 @@ function openStore(dataDirectory) {
     }
   }
 
-  function saveAiMappings(chatId, mappings, attemptedIds = []) {
+  function saveAiMappings(chatId, mappings, attemptedIds = [], planSignature = '') {
     const data = read();
     const s = ensureSession(data, chatId);
     for (const [nodeId, stationIds] of Object.entries(mappings)) {
@@ -100,6 +148,7 @@ function openStore(dataDirectory) {
     if (attemptedIds.length > 0) {
       s.aiAttempted = [...new Set([...s.aiAttempted, ...attemptedIds])];
     }
+    if (planSignature) s.planSignature = planSignature;
     write(data);
   }
 
@@ -137,6 +186,7 @@ function openStore(dataDirectory) {
   return {
     read,
     getSessionState,
+    syncPlanSignature,
     setManualOverride,
     clearManualOverride,
     saveAiMappings,

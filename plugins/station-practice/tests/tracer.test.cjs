@@ -142,3 +142,37 @@ test('openStore persists settings, autoAiMap, and stationLaunches', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('syncPlanSignature reconciles split and newly added stations cleanly', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp-plan-sync-'));
+  try {
+    const store = openStore(dir);
+    // Initial plan v1: clocks, consensus
+    store.saveAiMappings('c1', { n_old: ['consensus'], n_keep: ['clocks'] }, ['n_old', 'n_keep'], 'v1:clocks,consensus');
+    store.setManualOverride('c1', 'n_manual_split', ['consensus']);
+    store.setManualOverride('c1', 'n_manual_keep', ['clocks']);
+    store.recordStationLaunch('c1', 'consensus', 'prac_old_consensus');
+    store.recordStationLaunch('c1', 'clocks', 'prac_clocks');
+
+    // Teacher splits `consensus` into `raft-election` + `raft-log` and adds `sharding` (v2)
+    const synced = store.syncPlanSignature(
+      'c1',
+      'v2:clocks,raft-election,raft-log,sharding',
+      ['clocks', 'raft-election', 'raft-log', 'sharding'],
+    );
+
+    // Unchanged station mappings/launches survive
+    assert.deepEqual(synced.aiMappings.n_keep, ['clocks']);
+    assert.deepEqual(synced.manualOverrides.n_manual_keep.stationIds, ['clocks']);
+    assert.equal(synced.stationLaunches.clocks.practiceChatId, 'prac_clocks');
+
+    // Split/removed station references are pruned and aiAttempted is cleared so AI re-maps orphaned nodes
+    assert.equal(synced.aiMappings.n_old, undefined);
+    assert.equal(synced.manualOverrides.n_manual_split, undefined);
+    assert.equal(synced.stationLaunches.consensus, undefined);
+    assert.deepEqual(synced.aiAttempted, []);
+    assert.equal(synced.planSignature, 'v2:clocks,raft-election,raft-log,sharding');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

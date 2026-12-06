@@ -32,6 +32,12 @@ function parseJsonObject(text) {
   return JSON.parse(candidate.slice(start, end + 1));
 }
 
+function computePlanSignature(tree) {
+  if (!tree || !Array.isArray(tree.nodes)) return '';
+  const ids = tree.nodes.map((n) => n.id).sort().join(',');
+  return `v${tree.version ?? 0}:${ids}`;
+}
+
 function activate(ctx) {
   const store = openStore(ctx.dataDirectory);
   const aiInFlight = new Set(); // chatId currently running background AI mapping
@@ -63,7 +69,9 @@ function activate(ctx) {
         ? preloaded
         : readPracticeData();
 
-    const saved = store.getSessionState(chatId);
+    const planSig = computePlanSignature(chat.tree);
+    const validIds = chat.tree && Array.isArray(chat.tree.nodes) ? chat.tree.nodes.map((n) => n.id) : [];
+    const saved = store.syncPlanSignature(chatId, planSig, validIds);
     const traced = buildSessionStationMap({
       chat,
       graph,
@@ -79,7 +87,7 @@ function activate(ctx) {
 
     const settings = store.getSettings();
     if (settings.autoAiMap) {
-      maybeScheduleBackgroundAiMap(chatId, enriched, saved.aiAttempted);
+      maybeScheduleBackgroundAiMap(chatId, enriched, saved.aiAttempted, planSig);
     }
 
     return {
@@ -89,7 +97,7 @@ function activate(ctx) {
     };
   }
 
-  function maybeScheduleBackgroundAiMap(chatId, plan, aiAttempted) {
+  function maybeScheduleBackgroundAiMap(chatId, plan, aiAttempted, planSig) {
     if (aiInFlight.has(chatId) || ctx.signal.aborted) return;
     if (!plan || plan.stations.length === 0 || plan.unmapped.length === 0) return;
 
@@ -98,7 +106,7 @@ function activate(ctx) {
     if (pending.length === 0) return;
 
     aiInFlight.add(chatId);
-    void runBackgroundAiMap(chatId, plan.stations, pending)
+    void runBackgroundAiMap(chatId, plan.stations, pending, planSig)
       .catch(() => {
         // Silent background fallback (e.g., no model configured yet)
       })
@@ -107,7 +115,7 @@ function activate(ctx) {
       });
   }
 
-  async function runBackgroundAiMap(chatId, stations, targets) {
+  async function runBackgroundAiMap(chatId, stations, targets, planSig) {
     if (ctx.signal.aborted) return;
     const catalog = await ctx.inference.catalog();
     const model = pickModelFromCatalog(catalog);
@@ -169,7 +177,7 @@ function activate(ctx) {
     }
 
     if (attemptedIds.length > 0) {
-      store.saveAiMappings(chatId, collected, attemptedIds);
+      store.saveAiMappings(chatId, collected, attemptedIds, planSig);
       ctx.events.emit('mappings-updated', { chatId });
     }
   }
@@ -186,7 +194,9 @@ function activate(ctx) {
       if (!chat || !chat.tree || !Array.isArray(chat.tree.nodes) || chat.tree.nodes.length === 0) {
         continue;
       }
-      const saved = store.getSessionState(chat.id);
+      const planSig = computePlanSignature(chat.tree);
+      const validIds = chat.tree.nodes.map((n) => n.id);
+      const saved = store.syncPlanSignature(chat.id, planSig, validIds);
       const traced = buildSessionStationMap({
         chat,
         graph,
