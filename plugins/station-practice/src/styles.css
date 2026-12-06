@@ -287,11 +287,13 @@
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
+  min-width: max-content;
   white-space: nowrap;
 }
 
 .sp-v4-badge-host * {
   white-space: nowrap !important;
+  flex-shrink: 0;
 }
 
 .sp-v4-hidden-note {
@@ -553,14 +555,17 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
-  width: min(520px, 86vw);
-  padding: 4px;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 2px;
 }
 
 .sp-dialog-title {
   margin: 0;
   font-size: 16px;
   font-weight: 600;
+  padding-right: 28px;
 }
 
 .sp-dialog-node {
@@ -568,6 +573,8 @@
   border-radius: 8px;
   background: var(--muted);
   border: 1px solid var(--border);
+  min-width: 0;
+  word-break: break-word;
 }
 
 .sp-dialog-node-name {
@@ -586,8 +593,9 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 290px;
+  max-height: 300px;
   overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .sp-dialog-option {
@@ -598,6 +606,8 @@
   border-radius: 8px;
   border: 1px solid var(--border);
   cursor: pointer;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .sp-dialog-option:hover {
@@ -606,18 +616,30 @@
 
 .sp-dialog-option input {
   margin-top: 3px;
+  flex-shrink: 0;
   accent-color: var(--primary);
+}
+
+.sp-dialog-option-info {
+  flex: 1;
+  min-width: 0;
 }
 
 .sp-dialog-option-title {
   font-size: 13px;
   font-weight: 500;
+  line-height: 1.35;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .sp-dialog-option-summary {
   font-size: 11.5px;
   color: var(--muted-foreground);
   margin-top: 2px;
+  line-height: 1.35;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .sp-dialog-footer {
@@ -625,8 +647,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-top: 6px;
+  padding-top: 8px;
   border-top: 1px solid var(--border);
+  flex-wrap: wrap;
 }
 
 .sp-dialog-actions {
