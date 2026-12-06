@@ -17,6 +17,9 @@ const RESUME_ICON_SVG =
 const PIN_ICON_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>';
 
+const PIN_FILLED_ICON_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>';
+
 function statusBadgeMeta(station) {
   if (station.practiceStatus === 'completed') {
     return {
@@ -318,6 +321,18 @@ export function activate(ctx) {
         }
       }
 
+      function applyPinOrder(pinnedIds) {
+        const pinSet = new Set(pinnedIds || []);
+        for (const s of state.sessions) {
+          s.pinned = pinSet.has(s.id);
+        }
+        state.sessions.sort((a, b) => {
+          if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+          if (a.pinned && b.pinned) return pinnedIds.indexOf(a.id) - pinnedIds.indexOf(b.id);
+          return a.updatedAt < b.updatedAt ? 1 : -1;
+        });
+      }
+
       function renderSessionList() {
         sessionListEl.innerHTML = '';
         const q = state.sidebarQuery.trim().toLowerCase();
@@ -333,7 +348,10 @@ export function activate(ctx) {
           return;
         }
 
-        for (const sess of filtered) {
+        const pinnedItems = filtered.filter((s) => s.pinned);
+        const unpinnedItems = filtered.filter((s) => !s.pinned);
+
+        function appendRow(sess) {
           const itemWrap = document.createElement('div');
           itemWrap.className = `sp-v4-session-item${sess.id === state.selectedChatId ? ' is-active' : ''}${sess.pinned ? ' is-pinned' : ''}`;
           itemWrap.addEventListener('click', () => {
@@ -364,12 +382,16 @@ export function activate(ctx) {
           pinBtn.className = `sp-v4-pin-btn${sess.pinned ? ' is-pinned' : ''}`;
           pinBtn.title = sess.pinned ? 'Unpin teaching plan' : 'Pin teaching plan';
           pinBtn.setAttribute('aria-label', sess.pinned ? `Unpin ${sess.title}` : `Pin ${sess.title}`);
-          pinBtn.innerHTML = PIN_ICON_SVG;
+          pinBtn.innerHTML = sess.pinned ? PIN_FILLED_ICON_SVG : PIN_ICON_SVG;
           pinBtn.addEventListener('click', async (e) => {
+            e.preventDefault();
             e.stopPropagation();
             try {
-              await ctx.call('togglePinSession', { chatId: sess.id });
-              await loadSessions(true);
+              const res = await ctx.call('togglePinSession', { chatId: sess.id });
+              if (res && Array.isArray(res.pinnedSessions)) {
+                applyPinOrder(res.pinnedSessions);
+                renderSessionList();
+              }
             } catch {
               // ignore
             }
@@ -377,6 +399,24 @@ export function activate(ctx) {
           itemWrap.appendChild(pinBtn);
 
           sessionListEl.appendChild(itemWrap);
+        }
+
+        if (pinnedItems.length > 0) {
+          const pinHead = document.createElement('div');
+          pinHead.className = 'sp-v4-group-label';
+          pinHead.textContent = 'Pinned';
+          sessionListEl.appendChild(pinHead);
+          for (const sess of pinnedItems) appendRow(sess);
+        }
+
+        if (unpinnedItems.length > 0) {
+          if (pinnedItems.length > 0) {
+            const allHead = document.createElement('div');
+            allHead.className = 'sp-v4-group-label';
+            allHead.textContent = 'All plans';
+            sessionListEl.appendChild(allHead);
+          }
+          for (const sess of unpinnedItems) appendRow(sess);
         }
       }
 
@@ -460,6 +500,31 @@ export function activate(ctx) {
         // Right-side actions on the same single line
         const right = document.createElement('div');
         right.className = 'sp-v4-card-actions';
+
+        if (station.isOpenEndedGoal && station.nodeCount === 0) {
+          ctx.ui.mountButton(
+            right,
+            {
+              label: 'Hide',
+              variant: 'ghost',
+              size: 'sm',
+              title: 'Hide this open-ended goal station again',
+              onClick: async () => {
+                try {
+                  const updated = await ctx.call('hideOpenEndedStation', {
+                    chatId: plan.chatId,
+                    stationId: station.id,
+                  });
+                  state.plan = updated;
+                  render();
+                } catch {
+                  // ignore
+                }
+              },
+            },
+            { signal },
+          );
+        }
 
         if (station.practiceStatus === 'in_progress' && station.lastPracticeChatId) {
           ctx.ui.mountButton(
@@ -772,6 +837,11 @@ export function activate(ctx) {
       }
 
       const unsubNotif = ctx.onNotification((event) => {
+        if (event.topic === 'pins-updated' && event.data && Array.isArray(event.data.pinnedSessions)) {
+          applyPinOrder(event.data.pinnedSessions);
+          renderSessionList();
+          return;
+        }
         if (event.topic === 'data-changed' || event.topic === 'mappings-updated') {
           loadSessions(true);
         }

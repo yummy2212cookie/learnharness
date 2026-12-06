@@ -58,8 +58,12 @@ function activate(ctx) {
       }
     }
 
-    // Re-number visible stations cleanly (1..K)
-    const renumbered = visibleStations.map((st, idx) => ({ ...st, order: idx + 1 }));
+    // Re-number visible stations cleanly (1..K) and mark restored open-ended goals
+    const renumbered = visibleStations.map((st, idx) => ({
+      ...st,
+      order: idx + 1,
+      isOpenEndedGoal: openEndedSet.has(st.id),
+    }));
     return {
       ...enriched,
       stations: renumbered,
@@ -365,7 +369,7 @@ function activate(ctx) {
     const chatId = input && typeof input === 'object' ? input.chatId : undefined;
     if (typeof chatId !== 'string' || !chatId) throw new Error('chatId is required.');
     const res = store.togglePinSession(chatId);
-    ctx.events.emit('data-changed', { sourceEvent: 'pin-toggled', chatId });
+    ctx.events.emit('pins-updated', res);
     return res;
   });
 
@@ -375,6 +379,16 @@ function activate(ctx) {
       throw new Error('chatId and stationId are required.');
     }
     store.setStationRestored(chatId, stationId, true);
+    ctx.events.emit('mappings-updated', { chatId });
+    return loadSessionPlan(chatId);
+  });
+
+  ctx.handle('hideOpenEndedStation', (input) => {
+    const { chatId, stationId } = input || {};
+    if (typeof chatId !== 'string' || !chatId || typeof stationId !== 'string' || !stationId) {
+      throw new Error('chatId and stationId are required.');
+    }
+    store.setStationRestored(chatId, stationId, false);
     ctx.events.emit('mappings-updated', { chatId });
     return loadSessionPlan(chatId);
   });
