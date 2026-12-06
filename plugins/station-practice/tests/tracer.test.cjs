@@ -196,3 +196,56 @@ test('openStore persists pinned teaching plans and open-ended capstone filtering
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('buildSessionStationMap assigns every node to at most ONE station', () => {
+  const chat = {
+    id: 'c_one',
+    title: 'Single Station Test',
+    updatedAt: '2026-12-06T23:00:00.000Z',
+    tree: {
+      version: 1,
+      nodes: [
+        { id: 's1', title: 'Station 1' },
+        { id: 's2', title: 'Station 2' },
+      ],
+      edges: [{ from: 's1', to: 's2' }],
+    },
+    messages: [
+      { id: 'm1', role: 'assistant', content: [{ type: 'toolCall', id: 'tc1', name: 'quiz', arguments: { nodeId: 's1' } }] },
+      { id: 'm2', role: 'assistant', content: [{ type: 'toolCall', id: 'tc2', name: 'quiz', arguments: { nodeId: 's2' } }] },
+    ],
+  };
+
+  const graph = {
+    propositions: [
+      {
+        id: 'n_multi_prov',
+        name: 'Shared concept',
+        statement: 'Mentioned in both s1 and s2.',
+        aliases: [],
+        provenance: [
+          { chatId: 'c_one', messageId: 'm1' },
+          { chatId: 'c_one', messageId: 'm2' },
+        ],
+      },
+      {
+        id: 'n_multi_ai',
+        name: 'Legacy AI multi',
+        statement: 'Previously had 2 AI stations saved.',
+        aliases: [],
+        provenance: [{ chatId: 'c_one', messageId: '' }],
+      },
+    ],
+  };
+
+  const res = buildSessionStationMap({
+    chat,
+    graph,
+    aiMappings: { n_multi_ai: ['s1', 's2'] },
+  });
+
+  const s1 = res.stations.find((s) => s.id === 's1');
+  const s2 = res.stations.find((s) => s.id === 's2');
+  assert.deepEqual(s1.nodes.map((n) => n.id), ['n_multi_prov', 'n_multi_ai']);
+  assert.deepEqual(s2.nodes.map((n) => n.id), []);
+});

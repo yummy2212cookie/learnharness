@@ -4,7 +4,7 @@
  * the automatic (traced / AI) mapping.
  */
 export function openReassignDialog(ctx, { plan, node, signal, onUpdated }) {
-  const selected = new Set(node.stationIds || []);
+  let selectedStationId = Array.isArray(node.stationIds) && node.stationIds[0] ? node.stationIds[0] : '';
   let busy = false;
   let dialogHandle = null;
 
@@ -15,7 +15,7 @@ export function openReassignDialog(ctx, { plan, node, signal, onUpdated }) {
 
     const title = document.createElement('h3');
     title.className = 'sp-dialog-title';
-    title.textContent = 'Assign proposition to stations';
+    title.textContent = 'Assign proposition to a station';
     root.appendChild(title);
 
     const nodeCard = document.createElement('div');
@@ -32,17 +32,19 @@ export function openReassignDialog(ctx, { plan, node, signal, onUpdated }) {
 
     const list = document.createElement('div');
     list.className = 'sp-dialog-list';
+    const radioName = `sp-station-pick-${node.id}`;
 
     for (const station of plan.stations) {
       const row = document.createElement('label');
       row.className = 'sp-dialog-option';
 
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = selected.has(station.id);
-      cb.addEventListener('change', () => {
-        if (cb.checked) selected.add(station.id);
-        else selected.delete(station.id);
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = radioName;
+      radio.value = station.id;
+      radio.checked = selectedStationId === station.id;
+      radio.addEventListener('change', () => {
+        if (radio.checked) selectedStationId = station.id;
       });
 
       const info = document.createElement('div');
@@ -59,7 +61,7 @@ export function openReassignDialog(ctx, { plan, node, signal, onUpdated }) {
         info.appendChild(stSummary);
       }
 
-      row.appendChild(cb);
+      row.appendChild(radio);
       row.appendChild(info);
       list.appendChild(row);
     }
@@ -126,7 +128,7 @@ export function openReassignDialog(ctx, { plan, node, signal, onUpdated }) {
             const updated = await ctx.call('setNodeStations', {
               chatId: plan.chatId,
               nodeId: node.id,
-              stationIds: [...selected],
+              stationIds: selectedStationId ? [selectedStationId] : [],
             });
             dialogHandle?.dispose();
             onUpdated(updated);

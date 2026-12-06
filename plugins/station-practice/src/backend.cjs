@@ -172,8 +172,8 @@ function activate(ctx) {
         .join('\n');
 
       const prompt = [
-        'Map each extracted knowledge graph proposition to the best matching learning plan station ID(s).',
-        'Pick 1 (or at most 2) matching station IDs from the plan list, or [] if none genuinely fit.',
+        'Map each extracted knowledge graph proposition to the SINGLE best-matching learning plan station ID.',
+        'Pick EXACTLY ONE primary station ID from the plan list (the station that directly teaches this concept), or [] if none genuinely fit.',
         'Respond with ONLY a valid JSON object: { "mappings": { "<propositionId>": ["<stationId>"] } }.',
         '',
         'PLAN STATIONS:',
@@ -204,8 +204,10 @@ function activate(ctx) {
         attemptedIds.push(node.id);
         const assigned = rawMap[node.id];
         if (Array.isArray(assigned)) {
-          const clean = assigned.filter((sid) => typeof sid === 'string' && validStationIds.has(sid));
-          if (clean.length > 0) collected[node.id] = clean;
+          const firstValid = assigned.find((sid) => typeof sid === 'string' && validStationIds.has(sid));
+          if (firstValid) collected[node.id] = [firstValid];
+        } else if (typeof assigned === 'string' && validStationIds.has(assigned)) {
+          collected[node.id] = [assigned];
         }
       }
     }
@@ -342,7 +344,8 @@ function activate(ctx) {
     const chat = ctx.learning.getSession(chatId);
     if (!chat || !chat.tree) throw new Error(`Session plan not found: ${chatId}`);
     const validIds = new Set(chat.tree.nodes.map((n) => n.id));
-    const filtered = stationIds.filter((id) => typeof id === 'string' && validIds.has(id));
+    const firstValid = stationIds.find((id) => typeof id === 'string' && validIds.has(id));
+    const filtered = firstValid ? [firstValid] : [];
 
     store.setManualOverride(chatId, nodeId, filtered);
     ctx.events.emit('mappings-updated', { chatId });

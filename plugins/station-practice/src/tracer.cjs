@@ -276,8 +276,9 @@ function buildSessionStationMap({ chat, graph, aiMappings = {}, manualOverrides 
 
     totalSessionNodes++;
 
-    // Deterministic trace
-    const tracedIds = new Set();
+    // Deterministic trace: pick the earliest (birth) station in transcript order
+    // so each proposition belongs to at most ONE station.
+    let tracedStationId = null;
     let sawEmptyMessageId = false;
     let sawProbe = false;
     for (const pt of chatPoints) {
@@ -288,14 +289,17 @@ function buildSessionStationMap({ chat, graph, aiMappings = {}, manualOverrides 
       const hit = trace.messageMap.get(pt.messageId);
       if (hit && hit.stationIds.length > 0) {
         for (const sid of hit.stationIds) {
-          if (validIds.has(sid)) tracedIds.add(sid);
+          if (validIds.has(sid) && !tracedStationId) {
+            tracedStationId = sid;
+            break;
+          }
         }
       } else if (hit && hit.reason === 'probe-phase') {
         sawProbe = true;
       }
     }
 
-    const tracedList = [...tracedIds];
+    const tracedList = tracedStationId ? [tracedStationId] : [];
     const manual = manualOverrides[prop.id];
     const ai = aiMappings[prop.id];
 
@@ -303,13 +307,15 @@ function buildSessionStationMap({ chat, graph, aiMappings = {}, manualOverrides 
     let source = 'unmapped';
 
     if (manual && Array.isArray(manual.stationIds)) {
-      assignedStationIds = manual.stationIds.filter((id) => validIds.has(id));
+      const firstValid = manual.stationIds.find((id) => validIds.has(id));
+      assignedStationIds = firstValid ? [firstValid] : [];
       source = 'manual';
     } else if (tracedList.length > 0) {
       assignedStationIds = tracedList;
       source = 'traced';
     } else if (Array.isArray(ai) && ai.length > 0) {
-      assignedStationIds = ai.filter((id) => validIds.has(id));
+      const firstValid = ai.find((id) => validIds.has(id));
+      assignedStationIds = firstValid ? [firstValid] : [];
       source = assignedStationIds.length > 0 ? 'ai' : 'unmapped';
     }
 
