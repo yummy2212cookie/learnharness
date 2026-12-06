@@ -176,3 +176,23 @@ test('syncPlanSignature reconciles split and newly added stations cleanly', () =
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('openStore persists pinned teaching plans and open-ended capstone filtering', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp-pin-capstone-'));
+  try {
+    const store = openStore(dir);
+    assert.deepEqual(store.getPinnedSessions(), []);
+    assert.equal(store.togglePinSession('chat_a').pinned, true);
+    assert.equal(store.togglePinSession('chat_b').pinned, true);
+    assert.deepEqual(store.getPinnedSessions(), ['chat_b', 'chat_a']);
+    assert.equal(store.togglePinSession('chat_b').pinned, false);
+    assert.deepEqual(store.getPinnedSessions(), ['chat_a']);
+
+    store.saveOpenEndedStations('chat_a', ['klausur-beherrschen'], 'v1:s1,s2,klausur-beherrschen');
+    assert.deepEqual(store.getSessionState('chat_a').openEndedStationIds, ['klausur-beherrschen']);
+    store.setStationRestored('chat_a', 'klausur-beherrschen', true);
+    assert.deepEqual(store.getSessionState('chat_a').restoredStationIds, ['klausur-beherrschen']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

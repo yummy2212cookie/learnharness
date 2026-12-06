@@ -14,6 +14,9 @@ const CHEVRON_SVG =
 const RESUME_ICON_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>';
 
+const PIN_ICON_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>';
+
 function statusBadgeMeta(station) {
   if (station.practiceStatus === 'completed') {
     return {
@@ -331,27 +334,49 @@ export function activate(ctx) {
         }
 
         for (const sess of filtered) {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = `sp-v4-session-item${sess.id === state.selectedChatId ? ' is-active' : ''}`;
-          btn.addEventListener('click', () => {
+          const itemWrap = document.createElement('div');
+          itemWrap.className = `sp-v4-session-item${sess.id === state.selectedChatId ? ' is-active' : ''}${sess.pinned ? ' is-pinned' : ''}`;
+          itemWrap.addEventListener('click', () => {
             if (sess.id === state.selectedChatId) return;
             state.selectedChatId = sess.id;
             renderSessionList();
             loadPlan(sess.id);
           });
 
+          const info = document.createElement('div');
+          info.className = 'sp-v4-session-info';
+
           const titleEl = document.createElement('div');
           titleEl.className = 'sp-v4-session-title';
+          titleEl.title = sess.title;
           titleEl.textContent = sess.title;
-          btn.appendChild(titleEl);
+          info.appendChild(titleEl);
 
           const meta = document.createElement('div');
           meta.className = 'sp-v4-session-meta';
           meta.textContent = `${sess.stats.practicedStations}/${sess.stats.totalStations} practiced · ${sess.stats.totalNodes} nodes`;
-          btn.appendChild(meta);
+          info.appendChild(meta);
 
-          sessionListEl.appendChild(btn);
+          itemWrap.appendChild(info);
+
+          const pinBtn = document.createElement('button');
+          pinBtn.type = 'button';
+          pinBtn.className = `sp-v4-pin-btn${sess.pinned ? ' is-pinned' : ''}`;
+          pinBtn.title = sess.pinned ? 'Unpin teaching plan' : 'Pin teaching plan';
+          pinBtn.setAttribute('aria-label', sess.pinned ? `Unpin ${sess.title}` : `Pin ${sess.title}`);
+          pinBtn.innerHTML = PIN_ICON_SVG;
+          pinBtn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            try {
+              await ctx.call('togglePinSession', { chatId: sess.id });
+              await loadSessions(true);
+            } catch {
+              // ignore
+            }
+          });
+          itemWrap.appendChild(pinBtn);
+
+          sessionListEl.appendChild(itemWrap);
         }
       }
 
@@ -414,11 +439,13 @@ export function activate(ctx) {
         });
         const titleSpan = document.createElement('span');
         titleSpan.className = 'sp-v4-card-title';
+        titleSpan.title = station.title;
         titleSpan.textContent = station.title;
         titleBtn.appendChild(titleSpan);
         left.appendChild(titleBtn);
 
         const badgeHost = document.createElement('span');
+        badgeHost.className = 'sp-v4-badge-host';
         const badge = statusBadgeMeta(station);
         ctx.ui.mountBadge(badgeHost, { text: badge.text, color: badge.color }, { signal });
         left.appendChild(badgeHost);
@@ -707,6 +734,36 @@ export function activate(ctx) {
         }
 
         inner.appendChild(cards);
+
+        if (Array.isArray(plan.hiddenStations) && plan.hiddenStations.length > 0) {
+          const hiddenNote = document.createElement('div');
+          hiddenNote.className = 'sp-v4-hidden-note';
+          const names = plan.hiddenStations.map((s) => `"${s.title}"`).join(', ');
+          const text = document.createElement('span');
+          text.textContent = `Open-ended goal excluded: ${names}`;
+          hiddenNote.appendChild(text);
+
+          for (const hs of plan.hiddenStations) {
+            const restoreBtn = document.createElement('button');
+            restoreBtn.type = 'button';
+            restoreBtn.className = 'sp-v4-link-btn';
+            restoreBtn.textContent = 'Show';
+            restoreBtn.addEventListener('click', async () => {
+              try {
+                const updated = await ctx.call('restoreHiddenStation', {
+                  chatId: plan.chatId,
+                  stationId: hs.id,
+                });
+                state.plan = updated;
+                render();
+              } catch {
+                // ignore
+              }
+            });
+            hiddenNote.appendChild(restoreBtn);
+          }
+          inner.appendChild(hiddenNote);
+        }
       }
 
       function render() {

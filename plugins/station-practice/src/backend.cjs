@@ -41,6 +41,38 @@ function computePlanSignature(tree) {
 function activate(ctx) {
   const store = openStore(ctx.dataDirectory);
   const aiInFlight = new Set(); // chatId currently running background AI mapping
+  const openEndedInFlight = new Set(); // chatId currently checking open-ended capstone stations
+
+  function applyOpenEndedFilter(enriched, saved) {
+    const openEndedSet = new Set(saved.openEndedStationIds || []);
+    const restoredSet = new Set(saved.restoredStationIds || []);
+    const hiddenStations = [];
+    const visibleStations = [];
+
+    for (const st of enriched.stations) {
+      // Never hide a station that actually has mapped nodes or was manually restored by the learner
+      if (openEndedSet.has(st.id) && !restoredSet.has(st.id) && st.nodeCount === 0) {
+        hiddenStations.push(st);
+      } else {
+        visibleStations.push(st);
+      }
+    }
+
+    // Re-number visible stations cleanly (1..K)
+    const renumbered = visibleStations.map((st, idx) => ({ ...st, order: idx + 1 }));
+    return {
+      ...enriched,
+      stations: renumbered,
+      hiddenStations,
+      stats: {
+        ...enriched.stats,
+        totalStations: renumbered.length,
+        practicedStations: renumbered.filter((s) => s.practiceStatus === 'completed').length,
+        inProgressStations: renumbered.filter((s) => s.practiceStatus === 'in_progress').length,
+        readyStations: renumbered.filter((s) => s.practiceStatus === 'ready').length,
+      },
+    };
+  }
 
   function readPracticeData(allSessions) {
     const list = allSessions || ctx.learning.listSessions();
@@ -84,14 +116,16 @@ function activate(ctx) {
       saved.stationLaunches,
       existingChatIds,
     );
+    const filtered = applyOpenEndedFilter(enriched, saved);
 
     const settings = store.getSettings();
     if (settings.autoAiMap) {
-      maybeScheduleBackgroundAiMap(chatId, enriched, saved.aiAttempted, planSig);
+      maybeScheduleBackgroundAiMap(chatId, filtered, saved.aiAttempted, planSig);
+      maybeScheduleOpenEndedCheck(chatId, enriched, saved.openEndedCheckedSignature, planSig);
     }
 
     return {
-      ...enriched,
+      ...filtered,
       aiMappingInProgress: aiInFlight.has(chatId),
       settings,
     };
@@ -182,6 +216,70 @@ function activate(ctx) {
     }
   }
 
+  function maybeScheduleOpenEndedCheck(chatId, enriched, checkedSig, planSig) {
+    if (openEndedInFlight.has(chatId) || ctx.signal.aborted) return;
+    if (!planSig || checkedSig === planSig) return;
+    if (!enriched || !Array.isArray(enriched.stations) || enriched.stations.length < 2) return;
+
+    // Only inspect the last station if it has 0 mapped nodes (a capstone / meta-goal node never finishes)
+    const lastStation = enriched.stations[enriched.stations.length - 1];
+    if (!lastStation || lastStation.nodeCount > 0) {
+      store.saveOpenEndedStations(chatId, [], planSig);
+      return;
+    }
+
+    openEndedInFlight.add(chatId);
+    void runOpenEndedCheck(chatId, enriched.stations, lastStation, planSig)
+      .catch(() => {
+        // Silent background fallback
+      })
+      .finally(() => {
+        openEndedInFlight.delete(chatId);
+      });
+  }
+
+  async function runOpenEndedCheck(chatId, allStations, lastStation, planSig) {
+    if (ctx.signal.aborted) return;
+    const catalog = await ctx.inference.catalog();
+    const model = pickModelFromCatalog(catalog);
+    if (!model) return;
+
+    const overview = allStations
+      .map((s) => `${s.order}. [${s.id}] ${s.title}${s.summary ? ` — ${s.summary}` : ''}`)
+      .join('\n');
+
+    const prompt = [
+      'Analyze the FINAL station of this learning plan.',
+      'Sometimes a tutor adds an open-ended meta-goal or capstone at the end of a plan (for example: "Klausur: das Skript beherrschen", "Master the full exam syllabus", "Exam readiness", "Overall mastery") rather than a concrete, self-contained topic.',
+      'Decide whether the final station is such an open-ended meta-goal that should be excluded from individual station practice.',
+      'Respond with ONLY a JSON object: { "isOpenEndedGoal": true | false }.',
+      '',
+      'FULL LEARNING PLAN:',
+      overview,
+      '',
+      `FINAL STATION TO EVALUATE: [${lastStation.id}] "${lastStation.title}"${lastStation.summary ? ` — ${lastStation.summary}` : ''}`,
+    ].join('\n');
+
+    const response = await ctx.inference.complete({
+      model,
+      purpose: 'background',
+      signal: ctx.signal,
+      context: {
+        systemPrompt: 'Return strict JSON only.',
+        messages: [{ role: 'user', content: prompt, timestamp: Date.now() }],
+      },
+      options: { temperature: 0, maxTokens: 128 },
+    });
+
+    if (response.stopReason === 'error' || response.stopReason === 'aborted') return;
+    const parsed = parseJsonObject(extractTextFromAssistant(response));
+    const openEndedIds = parsed && parsed.isOpenEndedGoal === true ? [lastStation.id] : [];
+    store.saveOpenEndedStations(chatId, openEndedIds, planSig);
+    if (openEndedIds.length > 0) {
+      ctx.events.emit('mappings-updated', { chatId });
+    }
+  }
+
   ctx.handle('getSessions', () => {
     const list = ctx.learning.listSessions();
     const graph = ctx.learning.graph();
@@ -209,16 +307,24 @@ function activate(ctx) {
         saved.stationLaunches,
         existingChatIds,
       );
+      const filtered = applyOpenEndedFilter(enriched, saved);
+      const pinnedSet = new Set(store.getPinnedSessions());
       sessions.push({
         id: chat.id,
         title: chat.title,
         updatedAt: chat.updatedAt,
         createdAt: chat.createdAt,
-        stats: enriched.stats,
+        pinned: pinnedSet.has(chat.id),
+        stats: filtered.stats,
       });
     }
 
-    sessions.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+    const pinOrder = store.getPinnedSessions();
+    sessions.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      if (a.pinned && b.pinned) return pinOrder.indexOf(a.id) - pinOrder.indexOf(b.id);
+      return a.updatedAt < b.updatedAt ? 1 : -1;
+    });
     return { sessions, settings: store.getSettings() };
   });
 
@@ -248,6 +354,24 @@ function activate(ctx) {
     if (typeof chatId !== 'string' || !chatId) throw new Error('chatId is required.');
     if (typeof nodeId !== 'string' || !nodeId) throw new Error('nodeId is required.');
     store.clearManualOverride(chatId, nodeId);
+    ctx.events.emit('mappings-updated', { chatId });
+    return loadSessionPlan(chatId);
+  });
+
+  ctx.handle('togglePinSession', (input) => {
+    const chatId = input && typeof input === 'object' ? input.chatId : undefined;
+    if (typeof chatId !== 'string' || !chatId) throw new Error('chatId is required.');
+    const res = store.togglePinSession(chatId);
+    ctx.events.emit('data-changed', { sourceEvent: 'pin-toggled', chatId });
+    return res;
+  });
+
+  ctx.handle('restoreHiddenStation', (input) => {
+    const { chatId, stationId } = input || {};
+    if (typeof chatId !== 'string' || !chatId || typeof stationId !== 'string' || !stationId) {
+      throw new Error('chatId and stationId are required.');
+    }
+    store.setStationRestored(chatId, stationId, true);
     ctx.events.emit('mappings-updated', { chatId });
     return loadSessionPlan(chatId);
   });
