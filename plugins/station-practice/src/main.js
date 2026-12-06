@@ -355,10 +355,27 @@ export function activate(ctx) {
         }
       }
 
-      function renderStationCard(station, plan) {
+      function renderStationCard(station, plan, isLast) {
         const isUpcoming = station.practiceStatus === 'upcoming';
         const expanded = state.expandedStations.has(station.id);
         const canExpand = station.nodeCount > 0;
+
+        const rowWrap = document.createElement('div');
+        rowWrap.className = `sp-v4-station-row is-${station.practiceStatus}`;
+
+        // Left vertical timeline rail (V2-style)
+        const rail = document.createElement('div');
+        rail.className = 'sp-v4-rail';
+        const dot = document.createElement('div');
+        dot.className = `sp-v4-dot is-${station.practiceStatus}`;
+        dot.textContent = station.practiceStatus === 'completed' ? '✓' : String(station.order);
+        rail.appendChild(dot);
+        if (!isLast) {
+          const line = document.createElement('div');
+          line.className = 'sp-v4-line';
+          rail.appendChild(line);
+        }
+        rowWrap.appendChild(rail);
 
         const card = document.createElement('article');
         card.className = `sp-v4-card${isUpcoming ? ' is-upcoming' : ''}${expanded ? ' is-expanded' : ''}`;
@@ -397,7 +414,7 @@ export function activate(ctx) {
         });
         const titleSpan = document.createElement('span');
         titleSpan.className = 'sp-v4-card-title';
-        titleSpan.textContent = `${station.order}. ${station.title}`;
+        titleSpan.textContent = station.title;
         titleBtn.appendChild(titleSpan);
         left.appendChild(titleBtn);
 
@@ -472,7 +489,8 @@ export function activate(ctx) {
           card.appendChild(body);
         }
 
-        return card;
+        rowWrap.appendChild(card);
+        return rowWrap;
       }
 
       function renderNodeRow(node, plan) {
@@ -622,12 +640,12 @@ export function activate(ctx) {
           inner.appendChild(err);
         }
 
-        // Stacked disconnected station cards
+        // Connected spaced station cards
         const cards = document.createElement('div');
         cards.className = 'sp-v4-cards';
-        for (const station of plan.stations) {
-          cards.appendChild(renderStationCard(station, plan));
-        }
+        plan.stations.forEach((station, idx) => {
+          cards.appendChild(renderStationCard(station, plan, idx === plan.stations.length - 1));
+        });
 
         // Quiet collapsed unmapped card only if unmapped nodes remain
         if (plan.unmapped.length > 0) {

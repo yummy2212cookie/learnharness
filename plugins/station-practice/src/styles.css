@@ -123,18 +123,76 @@
   color: var(--muted-foreground);
 }
 
-/* Disconnected station cards */
+/* Connected spaced station cards */
 .sp-v4-cards {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+}
+
+.sp-v4-station-row {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  gap: 14px;
+}
+
+.sp-v4-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.sp-v4-dot {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 600;
+  border: 2px solid var(--border);
+  background: var(--background);
+  color: var(--muted-foreground);
+  flex-shrink: 0;
+  margin-top: 12px;
+}
+
+.sp-v4-dot.is-completed {
+  border-color: #16a34a;
+  background: color-mix(in srgb, #16a34a 15%, var(--background));
+  color: #16a34a;
+}
+
+.sp-v4-dot.is-in_progress {
+  border-color: #2563eb;
+  background: color-mix(in srgb, #2563eb 15%, var(--background));
+  color: #2563eb;
+}
+
+.sp-v4-dot.is-ready {
+  border-color: #0d9488;
+  background: color-mix(in srgb, #0d9488 12%, var(--background));
+  color: #0d9488;
+}
+
+.sp-v4-line {
+  width: 2px;
+  flex: 1;
+  min-height: 18px;
+  background: var(--border);
+  margin: 4px 0;
 }
 
 .sp-v4-card {
   border: 1px solid var(--border);
   border-radius: 11px;
   background: var(--card, var(--background));
+  margin-bottom: 18px;
   transition: border-color 140ms ease, opacity 140ms ease;
+}
+
+.sp-v4-station-row:last-child .sp-v4-card {
+  margin-bottom: 0;
 }
 
 .sp-v4-card:hover:not(.is-upcoming) {
