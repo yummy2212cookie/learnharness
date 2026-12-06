@@ -11,6 +11,7 @@ function defaultData() {
     settings: {
       autoStartPractice: false,
       openingPromptTemplate: 'Let\'s practice the concepts from "{station}". Start with a targeted problem.',
+      autoAiMap: true,
     },
     sessions: {},
   };
@@ -48,25 +49,38 @@ function openStore(dataDirectory) {
     fs.renameSync(tmp, filePath);
   }
 
+  function ensureSession(data, chatId) {
+    if (!data.sessions[chatId]) {
+      data.sessions[chatId] = { aiMappings: {}, manualOverrides: {}, aiAttempted: [], stationLaunches: {} };
+    }
+    const s = data.sessions[chatId];
+    if (!s.aiMappings) s.aiMappings = {};
+    if (!s.manualOverrides) s.manualOverrides = {};
+    if (!Array.isArray(s.aiAttempted)) s.aiAttempted = [];
+    if (!s.stationLaunches) s.stationLaunches = {};
+    return s;
+  }
+
   function getSessionState(chatId) {
     const data = read();
     const s = data.sessions[chatId];
     return {
       aiMappings: s && typeof s.aiMappings === 'object' ? s.aiMappings : {},
       manualOverrides: s && typeof s.manualOverrides === 'object' ? s.manualOverrides : {},
+      aiAttempted: s && Array.isArray(s.aiAttempted) ? s.aiAttempted : [],
+      stationLaunches: s && typeof s.stationLaunches === 'object' ? s.stationLaunches : {},
     };
   }
 
   function setManualOverride(chatId, nodeId, stationIds) {
     const data = read();
-    if (!data.sessions[chatId]) data.sessions[chatId] = { aiMappings: {}, manualOverrides: {} };
-    if (!data.sessions[chatId].manualOverrides) data.sessions[chatId].manualOverrides = {};
-    data.sessions[chatId].manualOverrides[nodeId] = {
+    const s = ensureSession(data, chatId);
+    s.manualOverrides[nodeId] = {
       stationIds: [...new Set(stationIds)],
       updatedAt: new Date().toISOString(),
     };
     write(data);
-    return data.sessions[chatId];
+    return s;
   }
 
   function clearManualOverride(chatId, nodeId) {
@@ -77,13 +91,25 @@ function openStore(dataDirectory) {
     }
   }
 
-  function saveAiMappings(chatId, mappings) {
+  function saveAiMappings(chatId, mappings, attemptedIds = []) {
     const data = read();
-    if (!data.sessions[chatId]) data.sessions[chatId] = { aiMappings: {}, manualOverrides: {} };
-    if (!data.sessions[chatId].aiMappings) data.sessions[chatId].aiMappings = {};
+    const s = ensureSession(data, chatId);
     for (const [nodeId, stationIds] of Object.entries(mappings)) {
-      data.sessions[chatId].aiMappings[nodeId] = [...new Set(stationIds)];
+      s.aiMappings[nodeId] = [...new Set(stationIds)];
     }
+    if (attemptedIds.length > 0) {
+      s.aiAttempted = [...new Set([...s.aiAttempted, ...attemptedIds])];
+    }
+    write(data);
+  }
+
+  function recordStationLaunch(chatId, stationId, practiceChatId) {
+    const data = read();
+    const s = ensureSession(data, chatId);
+    s.stationLaunches[stationId] = {
+      practiceChatId,
+      launchedAt: new Date().toISOString(),
+    };
     write(data);
   }
 
@@ -96,6 +122,9 @@ function openStore(dataDirectory) {
     const next = { ...data.settings };
     if (typeof patch.autoStartPractice === 'boolean') {
       next.autoStartPractice = patch.autoStartPractice;
+    }
+    if (typeof patch.autoAiMap === 'boolean') {
+      next.autoAiMap = patch.autoAiMap;
     }
     if (typeof patch.openingPromptTemplate === 'string' && patch.openingPromptTemplate.trim()) {
       next.openingPromptTemplate = patch.openingPromptTemplate.trim();
@@ -111,6 +140,7 @@ function openStore(dataDirectory) {
     setManualOverride,
     clearManualOverride,
     saveAiMappings,
+    recordStationLaunch,
     getSettings,
     saveSettings,
   };

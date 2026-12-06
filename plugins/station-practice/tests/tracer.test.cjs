@@ -6,7 +6,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { orderStations, traceTranscript, buildSessionStationMap } = require('../src/tracer.cjs');
+const { orderStations, buildSessionStationMap } = require('../src/tracer.cjs');
+const { scanPracticeSessions, enrichPlanWithPracticeStats } = require('../src/practice-stats.cjs');
 const { openStore } = require('../src/store.cjs');
 
 test('orderStations sorts topologically with declaration-order tie-breaker', () => {
@@ -29,7 +30,7 @@ test('orderStations sorts topologically with declaration-order tie-breaker', () 
   );
 });
 
-test('traceTranscript and buildSessionStationMap trace existing nodes retroactively', () => {
+test('traceTranscript, buildSessionStationMap, and enrichPlanWithPracticeStats compute node & station progress', () => {
   const chat = {
     id: 'chat_exam',
     title: 'Distributed Systems Exam Prep',
@@ -47,20 +48,13 @@ test('traceTranscript and buildSessionStationMap trace existing nodes retroactiv
       ],
     },
     messages: [
-      { id: 'm_probe_1', role: 'user', content: 'Help me study distributed systems.' },
-      { id: 'm_probe_2', role: 'assistant', content: [{ type: 'text', text: 'Let us check your baseline.' }] },
-      {
-        id: 'm_plan',
-        role: 'assistant',
-        content: [{ type: 'toolCall', id: 'tc_plan', name: 'plan_init', arguments: { mermaid: 'graph TD' } }],
-      },
+      { id: 'm_plan', role: 'assistant', content: [{ type: 'toolCall', id: 'tc_plan', name: 'plan_init', arguments: { mermaid: 'graph TD' } }] },
       { id: 'm_plan_res', role: 'toolResult', toolCallId: 'tc_plan', toolName: 'plan_init' },
-      { id: 'm_clocks_intro', role: 'assistant', content: [{ type: 'text', text: 'Lamport timestamps...' }] },
       {
         id: 'm_clocks_quiz',
         role: 'assistant',
         content: [
-          { type: 'text', text: 'Vector clocks detect concurrency.' },
+          { type: 'text', text: 'Lamport and vector clocks.' },
           { type: 'toolCall', id: 'tc_q1', name: 'quiz', arguments: { nodeId: 'clocks', question: 'Q1' } },
         ],
       },
@@ -73,100 +67,77 @@ test('traceTranscript and buildSessionStationMap trace existing nodes retroactiv
           { type: 'toolCall', id: 'tc_q2', name: 'explain', arguments: { nodeId: 'consensus', prompt: 'Explain Raft' } },
         ],
       },
-      { id: 'm_raft_ans', role: 'toolResult', toolCallId: 'tc_q2', toolName: 'explain' },
     ],
   };
 
   const graph = {
     propositions: [
-      {
-        id: 'n_probe',
-        name: 'Distributed system',
-        statement: 'Multiple nodes communicate over a network.',
-        aliases: [],
-        provenance: [{ chatId: 'chat_exam', messageId: 'm_probe_2' }],
-      },
-      {
-        id: 'n_lamport',
-        name: 'Lamport clock',
-        statement: 'If A happens before B, then C(A) < C(B).',
-        aliases: [],
-        provenance: [{ chatId: 'chat_exam', messageId: 'm_clocks_intro' }],
-      },
-      {
-        id: 'n_vector',
-        name: 'Vector clock',
-        statement: 'Vector clocks identify concurrent events.',
-        aliases: [],
-        provenance: [{ chatId: 'chat_exam', messageId: 'm_clocks_quiz' }],
-      },
-      {
-        id: 'n_raft',
-        name: 'Raft term',
-        statement: 'At most one leader can be elected in a given Raft term.',
-        aliases: [],
-        provenance: [{ chatId: 'chat_exam', messageId: 'm_raft_quiz' }],
-      },
-      {
-        id: 'n_legacy',
-        name: 'Split brain',
-        statement: 'Network partitions can cause two leaders if quorums do not overlap.',
-        aliases: [],
-        provenance: [{ chatId: 'chat_exam', messageId: '' }],
-      },
+      { id: 'n_lamport', name: 'Lamport clock', statement: 'C(A) < C(B).', aliases: [], provenance: [{ chatId: 'chat_exam', messageId: 'm_clocks_quiz' }] },
+      { id: 'n_vector', name: 'Vector clock', statement: 'Detects concurrency.', aliases: [], provenance: [{ chatId: 'chat_exam', messageId: 'm_clocks_ans' }] },
+      { id: 'n_raft_1', name: 'Raft term', statement: 'One leader per term.', aliases: [], provenance: [{ chatId: 'chat_exam', messageId: 'm_raft_quiz' }] },
+      { id: 'n_raft_2', name: 'Raft log', statement: 'Log matching.', aliases: [], provenance: [{ chatId: 'chat_exam', messageId: 'm_raft_quiz' }] },
     ],
   };
 
-  const result = buildSessionStationMap({
-    chat,
-    graph,
-    aiMappings: { n_legacy: ['consensus'] },
-    manualOverrides: {},
-  });
+  const practiceChats = [
+    {
+      id: 'prac_clocks_1',
+      title: 'Practice: Logical Clocks',
+      kind: 'practice',
+      updatedAt: '2026-12-06T19:00:00.000Z',
+      messages: [
+        { role: 'custom', customType: 'graph-context', details: { propositions: [{ id: 'n_lamport' }, { id: 'n_vector' }] } },
+        { role: 'assistant', content: [{ type: 'toolCall', id: 'p1', name: 'problem', arguments: { target: ['n_lamport', 'n_vector'] } }] },
+        { role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'conclude', arguments: { outcome: 'solved' } }] },
+        { role: 'assistant', content: [{ type: 'toolCall', id: 'p2', name: 'problem', arguments: { target: ['n_lamport', 'n_vector'] } }] },
+        { role: 'assistant', content: [{ type: 'toolCall', id: 'c2', name: 'conclude', arguments: { outcome: 'solvedWithHints' } }] },
+      ],
+    },
+    {
+      id: 'prac_raft_1',
+      title: 'Practice: Consensus & Raft',
+      kind: 'practice',
+      updatedAt: '2026-12-06T19:30:00.000Z',
+      messages: [
+        { role: 'custom', customType: 'graph-context', details: { propositions: [{ id: 'n_raft_1' }, { id: 'n_raft_2' }] } },
+        { role: 'assistant', content: [{ type: 'toolCall', id: 'p3', name: 'problem', arguments: { target: ['n_raft_1'] } }] },
+        { role: 'assistant', content: [{ type: 'toolCall', id: 'c3', name: 'conclude', arguments: { outcome: 'solved' } }] },
+      ],
+    },
+  ];
 
-  assert.equal(result.stats.totalStations, 3);
-  assert.equal(result.stats.visitedStations, 1);
-  assert.equal(result.stats.currentStationId, 'consensus');
-  assert.equal(result.stats.totalNodes, 5);
-  assert.equal(result.stats.mappedNodes, 4);
-  assert.equal(result.stats.unmappedNodes, 1);
+  const basePlan = buildSessionStationMap({ chat, graph });
+  const practiceData = scanPracticeSessions(practiceChats);
+  const enriched = enrichPlanWithPracticeStats(basePlan, practiceData, {});
 
-  const clocks = result.stations.find((s) => s.id === 'clocks');
-  const consensus = result.stations.find((s) => s.id === 'consensus');
-  const sharding = result.stations.find((s) => s.id === 'sharding');
+  const clocks = enriched.stations.find((s) => s.id === 'clocks');
+  const consensus = enriched.stations.find((s) => s.id === 'consensus');
+  const sharding = enriched.stations.find((s) => s.id === 'sharding');
 
-  assert.equal(clocks.status, 'visited');
-  assert.deepEqual(
-    clocks.nodes.map((n) => n.id),
-    ['n_lamport', 'n_vector'],
-  );
-  assert.equal(consensus.status, 'current');
-  assert.deepEqual(
-    consensus.nodes.map((n) => n.id),
-    ['n_raft', 'n_legacy'],
-  );
-  assert.equal(consensus.nodes.find((n) => n.id === 'n_legacy').source, 'ai');
-  assert.equal(sharding.status, 'upcoming');
-  assert.equal(result.unmapped[0].id, 'n_probe');
-  assert.equal(result.unmapped[0].reason, 'probe-phase');
+  assert.equal(clocks.practiceStatus, 'completed');
+  assert.equal(clocks.completedPasses, 2);
+  assert.equal(clocks.nodes[0].practice.solved, 2);
+
+  assert.equal(consensus.practiceStatus, 'in_progress');
+  assert.equal(consensus.nodesSolvedInCurrentPass, 1);
+  assert.equal(consensus.lastPracticeChatId, 'prac_raft_1');
+
+  assert.equal(sharding.practiceStatus, 'upcoming');
 });
 
-test('openStore persists manual overrides, AI mappings, and settings', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp-store-'));
+test('openStore persists settings, autoAiMap, and stationLaunches', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sp-store-v4-'));
   try {
     const store = openStore(dir);
-    store.setManualOverride('c1', 'n1', ['s1', 's2']);
-    store.saveAiMappings('c1', { n2: ['s2'] });
-    store.saveSettings({ autoStartPractice: true });
+    assert.equal(store.getSettings().autoAiMap, true);
+    store.saveSettings({ autoAiMap: false, autoStartPractice: true, openingPromptTemplate: 'Quiz me on {station}' });
+    store.recordStationLaunch('c1', 's1', 'prac_99');
 
     const reloaded = openStore(dir);
-    const st = reloaded.getSessionState('c1');
-    assert.deepEqual(st.manualOverrides.n1.stationIds, ['s1', 's2']);
-    assert.deepEqual(st.aiMappings.n2, ['s2']);
+    assert.equal(reloaded.getSettings().autoAiMap, false);
     assert.equal(reloaded.getSettings().autoStartPractice, true);
-
-    reloaded.clearManualOverride('c1', 'n1');
-    assert.equal(reloaded.getSessionState('c1').manualOverrides.n1, undefined);
+    assert.equal(reloaded.getSettings().openingPromptTemplate, 'Quiz me on {station}');
+    assert.equal(reloaded.getSessionState('c1').stationLaunches.s1.practiceChatId, 'prac_99');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

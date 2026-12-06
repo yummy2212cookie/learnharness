@@ -2,75 +2,242 @@ import {
   EDIT_ICON_SVG,
   MAX_PRACTICE_PROPOSITIONS,
   PLAY_ICON_SVG,
-  SPARKLES_ICON_SVG,
   STATION_ICON_SVG,
   formatOpeningPrompt,
   launchPracticeSession,
 } from './practice-launcher.js';
 import { openReassignDialog } from './reassign-dialog.js';
 
-const STATUS_META = {
-  visited: { label: 'Completed', color: '#16a34a' },
-  current: { label: 'Current', color: '#2563eb' },
-  upcoming: { label: 'Upcoming', color: '#64748b' },
-};
+const CHEVRON_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>';
 
-const SOURCE_META = {
-  traced: { label: 'Traced', color: '#0d9488' },
-  ai: { label: 'AI', color: '#7c3aed' },
-  manual: { label: 'Manual', color: '#d97706' },
-  unmapped: { label: 'Unmapped', color: '#64748b' },
-};
+const RESUME_ICON_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>';
+
+function statusBadgeMeta(station) {
+  if (station.practiceStatus === 'completed') {
+    return {
+      text: `Completed · ${station.completedPasses}×`,
+      color: '#16a34a',
+    };
+  }
+  if (station.practiceStatus === 'in_progress') {
+    return {
+      text: `In progress · ${station.nodesSolvedInCurrentPass}/${station.nodeCount}`,
+      color: '#2563eb',
+    };
+  }
+  if (station.practiceStatus === 'ready') {
+    return {
+      text: 'Ready to practice',
+      color: '#0d9488',
+    };
+  }
+  return {
+    text: 'Upcoming',
+    color: '#64748b',
+  };
+}
 
 export function activate(ctx) {
   let pendingSessionId = null;
 
+  // ─── Plugin Settings (Settings → Community plugins → Station Practice) ───
+  ctx.registerSettings((container, signal) => {
+    let settings = {
+      autoStartPractice: false,
+      autoAiMap: true,
+      openingPromptTemplate: 'Let\'s practice the concepts from "{station}". Start with a targeted problem.',
+    };
+    let statusMsg = '';
+    let disposed = false;
+
+    container.innerHTML = '';
+    const root = document.createElement('div');
+    root.className = 'sp-settings';
+    container.appendChild(root);
+
+    async function load() {
+      try {
+        const res = await ctx.call('getSettings');
+        if (!disposed && !signal.aborted && res) {
+          settings = { ...settings, ...res };
+          render();
+        }
+      } catch {
+        render();
+      }
+    }
+
+    async function persist(patch, message) {
+      try {
+        const updated = await ctx.call('saveSettings', patch);
+        if (!disposed && !signal.aborted) {
+          settings = { ...settings, ...updated };
+          statusMsg = message || 'Saved.';
+          render();
+        }
+      } catch (err) {
+        if (!disposed && !signal.aborted) {
+          statusMsg = err instanceof Error ? err.message : String(err);
+          render();
+        }
+      }
+    }
+
+    function render() {
+      root.innerHTML = '';
+
+      // 1. Auto-send opener toggle
+      const row1 = document.createElement('label');
+      row1.className = 'sp-settings-row';
+      const r1Info = document.createElement('div');
+      const r1Title = document.createElement('div');
+      r1Title.className = 'sp-settings-title';
+      r1Title.textContent = 'Auto-send opening prompt';
+      const r1Desc = document.createElement('div');
+      r1Desc.className = 'sp-settings-desc';
+      r1Desc.textContent =
+        'When enabled, clicking Practice automatically sends the opening prompt below so the practice agent poses the first problem immediately.';
+      r1Info.appendChild(r1Title);
+      r1Info.appendChild(r1Desc);
+      const r1Cb = document.createElement('input');
+      r1Cb.type = 'checkbox';
+      r1Cb.checked = Boolean(settings.autoStartPractice);
+      r1Cb.addEventListener('change', () => persist({ autoStartPractice: r1Cb.checked }, 'Updated opener setting.'));
+      row1.appendChild(r1Info);
+      row1.appendChild(r1Cb);
+      root.appendChild(row1);
+
+      // 2. Opening prompt template
+      const row2 = document.createElement('div');
+      row2.className = 'sp-settings-block';
+      const r2Title = document.createElement('div');
+      r2Title.className = 'sp-settings-title';
+      r2Title.textContent = 'Opening prompt template';
+      const r2Desc = document.createElement('div');
+      r2Desc.className = 'sp-settings-desc';
+      r2Desc.textContent = 'Use {station} as a placeholder for the station title.';
+      const r2InputRow = document.createElement('div');
+      r2InputRow.className = 'sp-settings-input-row';
+      const r2Input = document.createElement('input');
+      r2Input.type = 'text';
+      r2Input.className = 'sp-settings-input';
+      r2Input.value = settings.openingPromptTemplate || '';
+      r2InputRow.appendChild(r2Input);
+      ctx.ui.mountButton(
+        r2InputRow,
+        {
+          label: 'Save',
+          variant: 'outline',
+          size: 'sm',
+          onClick: () => persist({ openingPromptTemplate: r2Input.value }, 'Saved opening prompt.'),
+        },
+        { signal },
+      );
+      row2.appendChild(r2Title);
+      row2.appendChild(r2Desc);
+      row2.appendChild(r2InputRow);
+      root.appendChild(row2);
+
+      // 3. Background AI mapping toggle
+      const row3 = document.createElement('label');
+      row3.className = 'sp-settings-row';
+      const r3Info = document.createElement('div');
+      const r3Title = document.createElement('div');
+      r3Title.className = 'sp-settings-title';
+      r3Title.textContent = 'Automatic background AI mapping';
+      const r3Desc = document.createElement('div');
+      r3Desc.className = 'sp-settings-desc';
+      r3Desc.textContent =
+        'Automatically classify legacy or pre-plan nodes that deterministic transcript tracing cannot place, using your configured LearnHarness model.';
+      r3Info.appendChild(r3Title);
+      r3Info.appendChild(r3Desc);
+      const r3Cb = document.createElement('input');
+      r3Cb.type = 'checkbox';
+      r3Cb.checked = Boolean(settings.autoAiMap);
+      r3Cb.addEventListener('change', () => persist({ autoAiMap: r3Cb.checked }, 'Updated AI mapping setting.'));
+      row3.appendChild(r3Info);
+      row3.appendChild(r3Cb);
+      root.appendChild(row3);
+
+      if (statusMsg) {
+        const note = document.createElement('div');
+        note.className = 'sp-settings-status';
+        note.textContent = statusMsg;
+        root.appendChild(note);
+      }
+    }
+
+    load();
+    return () => {
+      disposed = true;
+    };
+  });
+
+  // ─── Dedicated Minimal View (V4) ─────────────────────────────────────────
   ctx.registerView({
     id: 'station-practice',
     name: 'Station Practice',
     mount(container, signal) {
       const state = {
         sessions: [],
+        sidebarQuery: '',
         selectedChatId: pendingSessionId,
         plan: null,
-        settings: { autoStartPractice: false, openingPromptTemplate: '' },
+        settings: { autoStartPractice: false, autoAiMap: true, openingPromptTemplate: '' },
         expandedStations: new Set(),
         selectedNodeIds: new Set(),
-        filterStatus: 'all', // 'all' | 'visited' | 'current' | 'upcoming'
         loading: true,
-        classifying: false,
         launching: false,
         error: null,
-        notice: null,
       };
       pendingSessionId = null;
-
-      let treeHandle = null;
       let disposed = false;
 
       container.innerHTML = '';
-      const root = document.createElement('div');
-      root.className = 'sp-v1-shell';
-      container.appendChild(root);
+      const shell = document.createElement('div');
+      shell.className = 'sp-v4-shell';
+      container.appendChild(shell);
 
       const sidebar = document.createElement('aside');
-      sidebar.className = 'sp-v1-sidebar';
-      const main = document.createElement('section');
-      main.className = 'sp-v1-main';
-      root.appendChild(sidebar);
-      root.appendChild(main);
+      sidebar.className = 'sp-v4-sidebar';
+      const main = document.createElement('main');
+      main.className = 'sp-v4-main';
+      shell.appendChild(sidebar);
+      shell.appendChild(main);
 
-      function getAllPlanNodes(plan) {
+      // Build sidebar skeleton once so search input retains focus while typing
+      const sidebarHeader = document.createElement('div');
+      sidebarHeader.className = 'sp-v4-sidebar-head';
+      const sidebarTitle = document.createElement('div');
+      sidebarTitle.className = 'sp-v4-sidebar-title';
+      sidebarTitle.textContent = 'Teaching Plans';
+      const searchInput = document.createElement('input');
+      searchInput.type = 'search';
+      searchInput.className = 'sp-v4-search';
+      searchInput.placeholder = 'Search plans…';
+      searchInput.addEventListener('input', () => {
+        state.sidebarQuery = searchInput.value;
+        renderSessionList();
+      });
+      sidebarHeader.appendChild(sidebarTitle);
+      sidebarHeader.appendChild(searchInput);
+      sidebar.appendChild(sidebarHeader);
+
+      const sessionListEl = document.createElement('div');
+      sessionListEl.className = 'sp-v4-session-list';
+      sidebar.appendChild(sessionListEl);
+
+      function getAllNodes(plan) {
         const map = new Map();
         if (!plan) return map;
-        for (const st of plan.stations) {
-          for (const n of st.nodes) map.set(n.id, n);
-        }
+        for (const s of plan.stations) for (const n of s.nodes) map.set(n.id, n);
         for (const n of plan.unmapped) map.set(n.id, n);
         return map;
       }
 
-      async function loadSessions(preserveSelection = true) {
+      async function loadSessions(preserve = true) {
         state.loading = true;
         state.error = null;
         render();
@@ -79,7 +246,7 @@ export function activate(ctx) {
           if (disposed || signal.aborted) return;
           state.sessions = data.sessions || [];
           state.settings = data.settings || state.settings;
-          if (!preserveSelection || !state.selectedChatId || !state.sessions.some((s) => s.id === state.selectedChatId)) {
+          if (!preserve || !state.selectedChatId || !state.sessions.some((s) => s.id === state.selectedChatId)) {
             state.selectedChatId = state.sessions[0]?.id ?? null;
           }
           if (state.selectedChatId) {
@@ -100,18 +267,14 @@ export function activate(ctx) {
       async function loadPlan(chatId) {
         state.loading = true;
         state.error = null;
-        state.notice = null;
-        render();
+        renderMain();
         try {
           const plan = await ctx.call('getSessionPlan', { chatId });
           if (disposed || signal.aborted) return;
           state.plan = plan;
           state.settings = plan.settings || state.settings;
           state.selectedNodeIds.clear();
-          state.expandedStations = new Set(
-            plan.stations.filter((s) => s.status === 'visited' || s.status === 'current').slice(0, 2).map((s) => s.id),
-          );
-          if (plan.unmapped.length > 0) state.expandedStations.add('__unmapped__');
+          state.expandedStations.clear();
           state.loading = false;
           render();
         } catch (err) {
@@ -122,541 +285,414 @@ export function activate(ctx) {
         }
       }
 
-      async function runPractice(title, nodes) {
+      async function runPractice(title, nodes, stationId = null) {
         if (state.launching) return;
         state.launching = true;
         state.error = null;
-        render();
+        renderMain();
         try {
           const prompt = formatOpeningPrompt(state.settings.openingPromptTemplate, title);
-          await launchPracticeSession(ctx, {
+          const created = await launchPracticeSession(ctx, {
             title: `Practice: ${title}`,
             propositions: nodes,
             autoStart: Boolean(state.settings.autoStartPractice),
             openingPrompt: prompt,
           });
+          if (stationId && state.plan && created && created.id) {
+            await ctx.call('recordPracticeLaunch', {
+              chatId: state.plan.chatId,
+              stationId,
+              practiceChatId: created.id,
+            });
+          }
         } catch (err) {
           state.error = err instanceof Error ? err.message : String(err);
         } finally {
           if (!disposed && !signal.aborted) {
             state.launching = false;
-            render();
+            renderMain();
           }
         }
       }
 
-      async function runAiClassify() {
-        if (!state.plan || state.classifying) return;
-        state.classifying = true;
-        state.error = null;
-        state.notice = null;
-        render();
-        try {
-          const res = await ctx.call('classifyUnmapped', { chatId: state.plan.chatId });
-          if (disposed || signal.aborted) return;
-          state.plan = res.plan;
-          state.notice =
-            res.classifiedCount > 0
-              ? `AI mapped ${res.classifiedCount} previously unmapped proposition${res.classifiedCount === 1 ? '' : 's'} to stations.`
-              : 'No unmapped propositions could be matched to a station.';
-          await refreshSessionCounts();
-        } catch (err) {
-          if (!disposed && !signal.aborted) {
-            state.error = err instanceof Error ? err.message : String(err);
-          }
-        } finally {
-          if (!disposed && !signal.aborted) {
-            state.classifying = false;
-            render();
-          }
-        }
-      }
+      function renderSessionList() {
+        sessionListEl.innerHTML = '';
+        const q = state.sidebarQuery.trim().toLowerCase();
+        const filtered = q
+          ? state.sessions.filter((s) => s.title.toLowerCase().includes(q))
+          : state.sessions;
 
-      async function refreshSessionCounts() {
-        try {
-          const data = await ctx.call('getSessions');
-          if (!disposed && !signal.aborted) {
-            state.sessions = data.sessions || [];
-          }
-        } catch {
-          // ignore secondary refresh errors
-        }
-      }
-
-      function renderSidebar() {
-        sidebar.innerHTML = '';
-
-        const header = document.createElement('div');
-        header.className = 'sp-v1-sidebar-header';
-        const hTitle = document.createElement('div');
-        hTitle.className = 'sp-v1-sidebar-title';
-        hTitle.textContent = 'Teaching Plans';
-        const hSub = document.createElement('div');
-        hSub.className = 'sp-v1-sidebar-sub';
-        hSub.textContent = `${state.sessions.length} session${state.sessions.length === 1 ? '' : 's'} with plans`;
-        header.appendChild(hTitle);
-        header.appendChild(hSub);
-        sidebar.appendChild(header);
-
-        const list = document.createElement('div');
-        list.className = 'sp-v1-session-list';
-
-        if (state.sessions.length === 0 && !state.loading) {
+        if (filtered.length === 0 && !state.loading) {
           const empty = document.createElement('div');
           empty.className = 'sp-empty-muted';
-          empty.textContent = 'No teaching sessions with a learning plan yet.';
-          list.appendChild(empty);
+          empty.textContent = q ? 'No matching teaching plans.' : 'No teaching plans yet.';
+          sessionListEl.appendChild(empty);
+          return;
         }
 
-        for (const sess of state.sessions) {
+        for (const sess of filtered) {
           const btn = document.createElement('button');
           btn.type = 'button';
-          btn.className = `sp-v1-session-item${sess.id === state.selectedChatId ? ' is-active' : ''}`;
+          btn.className = `sp-v4-session-item${sess.id === state.selectedChatId ? ' is-active' : ''}`;
           btn.addEventListener('click', () => {
             if (sess.id === state.selectedChatId) return;
             state.selectedChatId = sess.id;
+            renderSessionList();
             loadPlan(sess.id);
           });
 
           const titleEl = document.createElement('div');
-          titleEl.className = 'sp-v1-session-title';
+          titleEl.className = 'sp-v4-session-title';
           titleEl.textContent = sess.title;
           btn.appendChild(titleEl);
 
           const meta = document.createElement('div');
-          meta.className = 'sp-v1-session-meta';
-          meta.textContent = `${sess.stats.visitedStations}/${sess.stats.totalStations} completed · ${sess.stats.mappedNodes}/${sess.stats.totalNodes} nodes mapped`;
+          meta.className = 'sp-v4-session-meta';
+          meta.textContent = `${sess.stats.practicedStations}/${sess.stats.totalStations} practiced · ${sess.stats.totalNodes} nodes`;
           btn.appendChild(meta);
 
-          if (sess.stats.unmappedNodes > 0) {
-            const unmappedTag = document.createElement('div');
-            unmappedTag.className = 'sp-v1-session-unmapped';
-            unmappedTag.textContent = `${sess.stats.unmappedNodes} unmapped`;
-            btn.appendChild(unmappedTag);
-          }
-
-          list.appendChild(btn);
+          sessionListEl.appendChild(btn);
         }
-
-        sidebar.appendChild(list);
       }
 
-      function buildTreeRows(plan) {
-        const rows = [];
-        const visibleStations =
-          state.filterStatus === 'all'
-            ? plan.stations
-            : plan.stations.filter((s) => s.status === state.filterStatus);
+      function renderStationCard(station, plan) {
+        const isUpcoming = station.practiceStatus === 'upcoming';
+        const expanded = state.expandedStations.has(station.id);
+        const canExpand = station.nodeCount > 0;
 
-        for (const station of visibleStations) {
-          const nodeIds = station.nodes.map((n) => n.id);
-          const selectedCount = nodeIds.filter((id) => state.selectedNodeIds.has(id)).length;
-          const allSelected = nodeIds.length > 0 && selectedCount === nodeIds.length;
-          const someSelected = selectedCount > 0 && selectedCount < nodeIds.length;
-          const expanded = state.expandedStations.has(station.id);
+        const card = document.createElement('article');
+        card.className = `sp-v4-card${isUpcoming ? ' is-upcoming' : ''}${expanded ? ' is-expanded' : ''}`;
 
-          const children = expanded
-            ? station.nodes.map((node) => ({
-                key: `node:${station.id}:${node.id}`,
-                selection: {
-                  label: `Select ${node.name}`,
-                  checked: state.selectedNodeIds.has(node.id),
-                  onChange: (checked) => {
-                    if (checked) state.selectedNodeIds.add(node.id);
-                    else state.selectedNodeIds.delete(node.id);
-                    renderMain();
-                  },
-                },
-                content: (el) => {
-                  const wrap = document.createElement('div');
-                  wrap.className = 'sp-node-row';
-                  const name = document.createElement('div');
-                  name.className = 'sp-node-name';
-                  name.textContent = node.name;
-                  const stmt = document.createElement('div');
-                  stmt.className = 'sp-node-stmt';
-                  stmt.textContent = node.statement;
-                  wrap.appendChild(name);
-                  wrap.appendChild(stmt);
-                  el.appendChild(wrap);
-                },
-                cells: {
-                  status: (el, cellSignal) => {
-                    const meta = SOURCE_META[node.source] || SOURCE_META.traced;
-                    ctx.ui.mountBadge(el, { text: meta.label, color: meta.color }, { signal: cellSignal });
-                  },
-                  actions: (el, cellSignal) => {
-                    ctx.ui.mountButton(
-                      el,
-                      {
-                        label: 'Reassign',
-                        icon: EDIT_ICON_SVG,
-                        variant: 'ghost',
-                        size: 'xs',
-                        onClick: () =>
-                          openReassignDialog(ctx, {
-                            plan,
-                            node,
-                            signal,
-                            onUpdated: (updated) => {
-                              state.plan = updated;
-                              refreshSessionCounts().then(() => render());
-                            },
-                          }),
-                      },
-                      { signal: cellSignal },
-                    );
-                  },
-                },
-              }))
-            : [];
+        // Single-line minimal header
+        const header = document.createElement('div');
+        header.className = 'sp-v4-card-header';
 
-          rows.push({
-            key: `station:${station.id}`,
-            disclosure:
-              station.nodes.length > 0
-                ? {
-                    label: `Toggle ${station.title}`,
-                    expanded,
-                    onChange: (next) => {
-                      if (next) state.expandedStations.add(station.id);
-                      else state.expandedStations.delete(station.id);
-                      renderMain();
-                    },
-                  }
-                : undefined,
-            selection: {
-              label: `Select all nodes in ${station.title}`,
-              checked: allSelected,
-              indeterminate: someSelected,
-              disabled: station.nodes.length === 0,
-              onChange: (checked) => {
-                for (const id of nodeIds) {
-                  if (checked) state.selectedNodeIds.add(id);
-                  else state.selectedNodeIds.delete(id);
-                }
-                renderMain();
-              },
-            },
-            content: (el) => {
-              const wrap = document.createElement('div');
-              wrap.className = 'sp-station-row';
-              const top = document.createElement('div');
-              top.className = 'sp-station-title';
-              top.textContent = `${station.order}. ${station.title}`;
-              const count = document.createElement('span');
-              count.className = 'sp-station-count';
-              count.textContent = `${station.nodeCount} node${station.nodeCount === 1 ? '' : 's'}`;
-              top.appendChild(count);
-              wrap.appendChild(top);
-              if (station.summary) {
-                const sub = document.createElement('div');
-                sub.className = 'sp-station-summary';
-                sub.textContent = station.summary;
-                wrap.appendChild(sub);
-              }
-              el.appendChild(wrap);
-            },
-            cells: {
-              status: (el, cellSignal) => {
-                const meta = STATUS_META[station.status] || STATUS_META.upcoming;
-                ctx.ui.mountBadge(el, { text: meta.label, color: meta.color }, { signal: cellSignal });
-              },
-              actions: (el, cellSignal) => {
-                ctx.ui.mountButton(
-                  el,
-                  {
-                    label: 'Practice',
-                    icon: PLAY_ICON_SVG,
-                    variant: station.status === 'visited' ? 'default' : 'outline',
-                    size: 'xs',
-                    disabled: station.nodes.length === 0 || state.launching,
-                    onClick: () => runPractice(station.title, station.nodes),
-                  },
-                  { signal: cellSignal },
-                );
-              },
-            },
-            children,
-          });
-        }
+        const left = document.createElement('div');
+        left.className = 'sp-v4-card-left';
 
-        if (plan.unmapped.length > 0) {
-          const expanded = state.expandedStations.has('__unmapped__');
-          rows.push({
-            key: 'station:__unmapped__',
-            disclosure: {
-              label: 'Toggle unmapped propositions',
-              expanded,
-              onChange: (next) => {
-                if (next) state.expandedStations.add('__unmapped__');
-                else state.expandedStations.delete('__unmapped__');
-                renderMain();
-              },
-            },
-            content: (el) => {
-              const wrap = document.createElement('div');
-              wrap.className = 'sp-station-row';
-              const top = document.createElement('div');
-              top.className = 'sp-station-title';
-              top.textContent = 'Unmapped / Pre-plan nodes';
-              const count = document.createElement('span');
-              count.className = 'sp-station-count';
-              count.textContent = `${plan.unmapped.length} node${plan.unmapped.length === 1 ? '' : 's'}`;
-              top.appendChild(count);
-              wrap.appendChild(top);
-              const sub = document.createElement('div');
-              sub.className = 'sp-station-summary';
-              sub.textContent = 'Legacy nodes without messageId or extracted during probe phase — map with AI or assign manually.';
-              wrap.appendChild(sub);
-              el.appendChild(wrap);
-            },
-            cells: {
-              status: (el, cellSignal) => {
-                ctx.ui.mountBadge(el, { text: 'Needs mapping', color: '#d97706' }, { signal: cellSignal });
-              },
-              actions: (el, cellSignal) => {
-                ctx.ui.mountButton(
-                  el,
-                  {
-                    label: state.classifying ? 'Mapping…' : 'AI Map',
-                    icon: SPARKLES_ICON_SVG,
-                    variant: 'secondary',
-                    size: 'xs',
-                    disabled: state.classifying,
-                    onClick: () => runAiClassify(),
-                  },
-                  { signal: cellSignal },
-                );
-              },
-            },
-            children: expanded
-              ? plan.unmapped.map((node) => ({
-                  key: `unmapped:${node.id}`,
-                  selection: {
-                    label: `Select ${node.name}`,
-                    checked: state.selectedNodeIds.has(node.id),
-                    onChange: (checked) => {
-                      if (checked) state.selectedNodeIds.add(node.id);
-                      else state.selectedNodeIds.delete(node.id);
-                      renderMain();
-                    },
-                  },
-                  content: (el) => {
-                    const wrap = document.createElement('div');
-                    wrap.className = 'sp-node-row';
-                    const name = document.createElement('div');
-                    name.className = 'sp-node-name';
-                    name.textContent = node.name;
-                    const stmt = document.createElement('div');
-                    stmt.className = 'sp-node-stmt';
-                    stmt.textContent = node.statement;
-                    wrap.appendChild(name);
-                    wrap.appendChild(stmt);
-                    el.appendChild(wrap);
-                  },
-                  cells: {
-                    status: (el, cellSignal) => {
-                      const label =
-                        node.reason === 'probe-phase'
-                          ? 'Probe'
-                          : node.reason === 'legacy-no-message-id'
-                            ? 'Legacy'
-                            : 'Unmapped';
-                      ctx.ui.mountBadge(el, { text: label, color: '#64748b' }, { signal: cellSignal });
-                    },
-                    actions: (el, cellSignal) => {
-                      ctx.ui.mountButton(
-                        el,
-                        {
-                          label: 'Assign',
-                          icon: EDIT_ICON_SVG,
-                          variant: 'outline',
-                          size: 'xs',
-                          onClick: () =>
-                            openReassignDialog(ctx, {
-                              plan,
-                              node,
-                              signal,
-                              onUpdated: (updated) => {
-                                state.plan = updated;
-                                refreshSessionCounts().then(() => render());
-                              },
-                            }),
-                        },
-                        { signal: cellSignal },
-                      );
-                    },
-                  },
-                }))
-              : [],
-          });
-        }
-
-        return rows;
-      }
-
-      function renderMain() {
-        treeHandle?.dispose();
-        treeHandle = null;
-        main.innerHTML = '';
-
-        if (state.loading) {
-          const loading = document.createElement('div');
-          loading.className = 'sp-empty-state';
-          loading.textContent = 'Tracing plan stations and graph propositions…';
-          main.appendChild(loading);
-          return;
-        }
-
-        if (!state.plan) {
-          const empty = document.createElement('div');
-          empty.className = 'sp-empty-state';
-          empty.textContent = 'Select a teaching session with a learning plan to inspect its stations and start isolated practice.';
-          main.appendChild(empty);
-          return;
-        }
-
-        const plan = state.plan;
-
-        const topBar = document.createElement('div');
-        topBar.className = 'sp-v1-header';
-
-        const titleCol = document.createElement('div');
-        const h1 = document.createElement('h2');
-        h1.className = 'sp-v1-title';
-        h1.textContent = plan.title;
-        const subtitle = document.createElement('div');
-        subtitle.className = 'sp-v1-subtitle';
-        subtitle.textContent = `${plan.stats.visitedStations} of ${plan.stats.totalStations} stations completed · ${plan.stats.mappedNodes} of ${plan.stats.totalNodes} propositions traced`;
-        titleCol.appendChild(h1);
-        titleCol.appendChild(subtitle);
-        topBar.appendChild(titleCol);
-
-        const actionsCol = document.createElement('div');
-        actionsCol.className = 'sp-v1-header-actions';
-
-        // Quick-start toggle
-        const toggleLabel = document.createElement('label');
-        toggleLabel.className = 'sp-toggle';
-        const toggleCb = document.createElement('input');
-        toggleCb.type = 'checkbox';
-        toggleCb.checked = Boolean(state.settings.autoStartPractice);
-        toggleCb.addEventListener('change', async () => {
-          state.settings.autoStartPractice = toggleCb.checked;
-          try {
-            await ctx.call('saveSettings', { autoStartPractice: toggleCb.checked });
-          } catch {
-            // ignore
-          }
+        const arrowBtn = document.createElement('button');
+        arrowBtn.type = 'button';
+        arrowBtn.className = `sp-v4-chevron${expanded ? ' is-open' : ''}`;
+        arrowBtn.setAttribute('aria-label', expanded ? `Collapse ${station.title}` : `Expand ${station.title}`);
+        arrowBtn.setAttribute('aria-expanded', String(expanded));
+        arrowBtn.disabled = !canExpand;
+        arrowBtn.innerHTML = CHEVRON_SVG;
+        arrowBtn.addEventListener('click', () => {
+          if (!canExpand) return;
+          if (expanded) state.expandedStations.delete(station.id);
+          else state.expandedStations.add(station.id);
+          renderMain();
         });
-        const toggleText = document.createElement('span');
-        toggleText.textContent = 'Auto-send opener';
-        toggleLabel.appendChild(toggleCb);
-        toggleLabel.appendChild(toggleText);
-        actionsCol.appendChild(toggleLabel);
+        left.appendChild(arrowBtn);
 
-        if (plan.unmapped.length > 0) {
+        const titleBtn = document.createElement('button');
+        titleBtn.type = 'button';
+        titleBtn.className = 'sp-v4-card-title-btn';
+        titleBtn.disabled = !canExpand;
+        titleBtn.addEventListener('click', () => {
+          if (!canExpand) return;
+          if (expanded) state.expandedStations.delete(station.id);
+          else state.expandedStations.add(station.id);
+          renderMain();
+        });
+        const titleSpan = document.createElement('span');
+        titleSpan.className = 'sp-v4-card-title';
+        titleSpan.textContent = `${station.order}. ${station.title}`;
+        titleBtn.appendChild(titleSpan);
+        left.appendChild(titleBtn);
+
+        const badgeHost = document.createElement('span');
+        const badge = statusBadgeMeta(station);
+        ctx.ui.mountBadge(badgeHost, { text: badge.text, color: badge.color }, { signal });
+        left.appendChild(badgeHost);
+
+        const countSpan = document.createElement('span');
+        countSpan.className = 'sp-v4-card-count';
+        countSpan.textContent = `${station.nodeCount} node${station.nodeCount === 1 ? '' : 's'}`;
+        left.appendChild(countSpan);
+
+        header.appendChild(left);
+
+        // Right-side actions on the same single line
+        const right = document.createElement('div');
+        right.className = 'sp-v4-card-actions';
+
+        if (station.practiceStatus === 'in_progress' && station.lastPracticeChatId) {
           ctx.ui.mountButton(
-            actionsCol,
+            right,
             {
-              label: state.classifying ? 'Mapping…' : `AI Map (${plan.unmapped.length})`,
-              icon: SPARKLES_ICON_SVG,
-              variant: 'secondary',
+              label: 'Resume',
+              icon: RESUME_ICON_SVG,
+              variant: 'ghost',
               size: 'sm',
-              disabled: state.classifying,
-              onClick: () => runAiClassify(),
+              onClick: () => ctx.app.openSession(station.lastPracticeChatId),
             },
             { signal },
           );
         }
 
-        const selectedNodes = [...state.selectedNodeIds]
-          .map((id) => getAllPlanNodes(plan).get(id))
-          .filter(Boolean);
+        if (!isUpcoming) {
+          ctx.ui.mountButton(
+            right,
+            {
+              label: station.practiceStatus === 'completed' ? 'Practice again' : 'Practice',
+              icon: PLAY_ICON_SVG,
+              variant: station.practiceStatus === 'ready' ? 'default' : 'outline',
+              size: 'sm',
+              disabled: station.nodeCount === 0 || state.launching,
+              onClick: () => runPractice(station.title, station.nodes, station.id),
+            },
+            { signal },
+          );
+        }
+
+        header.appendChild(right);
+        card.appendChild(header);
+
+        // Expanded content
+        if (expanded && canExpand) {
+          const body = document.createElement('div');
+          body.className = 'sp-v4-card-body';
+
+          if (station.summary) {
+            const sum = document.createElement('p');
+            sum.className = 'sp-v4-card-summary';
+            sum.textContent = station.summary;
+            body.appendChild(sum);
+          }
+
+          const list = document.createElement('div');
+          list.className = 'sp-v4-node-list';
+
+          for (const node of station.nodes) {
+            list.appendChild(renderNodeRow(node, plan));
+          }
+
+          body.appendChild(list);
+          card.appendChild(body);
+        }
+
+        return card;
+      }
+
+      function renderNodeRow(node, plan) {
+        const row = document.createElement('div');
+        row.className = 'sp-v4-node-row';
+
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = state.selectedNodeIds.has(node.id);
+        cb.addEventListener('change', () => {
+          if (cb.checked) state.selectedNodeIds.add(node.id);
+          else state.selectedNodeIds.delete(node.id);
+          renderMain();
+        });
+        row.appendChild(cb);
+
+        const info = document.createElement('div');
+        info.className = 'sp-v4-node-info';
+        const name = document.createElement('div');
+        name.className = 'sp-v4-node-name';
+        name.textContent = node.name;
+        const stmt = document.createElement('div');
+        stmt.className = 'sp-v4-node-stmt';
+        stmt.textContent = node.statement;
+        info.appendChild(name);
+        info.appendChild(stmt);
+        row.appendChild(info);
+
+        const right = document.createElement('div');
+        right.className = 'sp-v4-node-right';
+
+        const solved = node.practice ? node.practice.solved : 0;
+        const countPill = document.createElement('span');
+        countPill.className = `sp-v4-practice-count${solved > 0 ? ' is-practiced' : ''}`;
+        countPill.title =
+          node.practice && node.practice.attempted > 0
+            ? `Solved ${solved}× (${node.practice.attempted} total attempts)`
+            : 'Not practiced yet';
+        countPill.textContent = `${solved}×`;
+        right.appendChild(countPill);
 
         ctx.ui.mountButton(
-          actionsCol,
+          right,
           {
-            label:
-              selectedNodes.length > 0
-                ? `Practice Selected (${Math.min(selectedNodes.length, MAX_PRACTICE_PROPOSITIONS)})`
-                : 'Practice Selected',
-            icon: PLAY_ICON_SVG,
-            variant: 'default',
-            size: 'sm',
-            disabled: selectedNodes.length === 0 || state.launching,
-            onClick: () => runPractice(`${plan.title} — Custom Selection`, selectedNodes),
+            label: 'Reassign',
+            icon: EDIT_ICON_SVG,
+            iconOnly: true,
+            variant: 'ghost',
+            size: 'icon-xs',
+            title: 'Assign to different station(s)',
+            onClick: () =>
+              openReassignDialog(ctx, {
+                plan,
+                node,
+                signal,
+                onUpdated: (updated) => {
+                  state.plan = updated;
+                  render();
+                },
+              }),
           },
           { signal },
         );
 
-        topBar.appendChild(actionsCol);
-        main.appendChild(topBar);
+        row.appendChild(right);
+        return row;
+      }
+
+      function renderMain() {
+        main.innerHTML = '';
+
+        if (state.loading) {
+          const el = document.createElement('div');
+          el.className = 'sp-empty-state';
+          el.textContent = 'Loading learning plan…';
+          main.appendChild(el);
+          return;
+        }
+
+        if (!state.plan) {
+          const el = document.createElement('div');
+          el.className = 'sp-empty-state';
+          el.textContent = 'Select a teaching plan from the sidebar to practice its stations.';
+          main.appendChild(el);
+          return;
+        }
+
+        const plan = state.plan;
+        const inner = document.createElement('div');
+        inner.className = 'sp-v4-inner';
+        main.appendChild(inner);
+
+        // Minimal page header
+        const top = document.createElement('header');
+        top.className = 'sp-v4-header';
+
+        const titleWrap = document.createElement('div');
+        const h1 = document.createElement('h1');
+        h1.className = 'sp-v4-title';
+        h1.textContent = plan.title;
+        const sub = document.createElement('div');
+        sub.className = 'sp-v4-subtitle';
+        sub.textContent = `${plan.stats.practicedStations} of ${plan.stats.totalStations} stations practiced · ${plan.stats.totalNodes} propositions`;
+        titleWrap.appendChild(h1);
+        titleWrap.appendChild(sub);
+        top.appendChild(titleWrap);
+
+        if (state.selectedNodeIds.size > 0) {
+          const allNodes = getAllNodes(plan);
+          const selectedNodes = [...state.selectedNodeIds].map((id) => allNodes.get(id)).filter(Boolean);
+          const selActions = document.createElement('div');
+          selActions.className = 'sp-v4-card-actions';
+          ctx.ui.mountButton(
+            selActions,
+            {
+              label: 'Clear',
+              variant: 'ghost',
+              size: 'sm',
+              onClick: () => {
+                state.selectedNodeIds.clear();
+                renderMain();
+              },
+            },
+            { signal },
+          );
+          ctx.ui.mountButton(
+            selActions,
+            {
+              label: `Practice Selected (${Math.min(selectedNodes.length, MAX_PRACTICE_PROPOSITIONS)})`,
+              icon: PLAY_ICON_SVG,
+              variant: 'default',
+              size: 'sm',
+              disabled: state.launching,
+              onClick: () => runPractice(`${plan.title} — Custom Selection`, selectedNodes),
+            },
+            { signal },
+          );
+          top.appendChild(selActions);
+        }
+
+        inner.appendChild(top);
 
         if (state.error) {
           const err = document.createElement('div');
           err.className = 'sp-banner sp-banner-error';
           err.textContent = state.error;
-          main.appendChild(err);
+          inner.appendChild(err);
         }
 
-        if (state.notice) {
-          const note = document.createElement('div');
-          note.className = 'sp-banner sp-banner-info';
-          note.textContent = state.notice;
-          main.appendChild(note);
+        // Stacked disconnected station cards
+        const cards = document.createElement('div');
+        cards.className = 'sp-v4-cards';
+        for (const station of plan.stations) {
+          cards.appendChild(renderStationCard(station, plan));
         }
 
-        if (selectedNodes.length > MAX_PRACTICE_PROPOSITIONS) {
-          const warn = document.createElement('div');
-          warn.className = 'sp-banner sp-banner-warn';
-          warn.textContent = `LearnHarness supports up to ${MAX_PRACTICE_PROPOSITIONS} propositions per practice session (${selectedNodes.length} selected; first ${MAX_PRACTICE_PROPOSITIONS} will be included).`;
-          main.appendChild(warn);
-        }
+        // Quiet collapsed unmapped card only if unmapped nodes remain
+        if (plan.unmapped.length > 0) {
+          const expanded = state.expandedStations.has('__unmapped__');
+          const uCard = document.createElement('article');
+          uCard.className = `sp-v4-card is-unmapped${expanded ? ' is-expanded' : ''}`;
 
-        // Filter bar
-        const filterRow = document.createElement('div');
-        filterRow.className = 'sp-filter-row';
-        for (const opt of [
-          { id: 'all', label: `All (${plan.stations.length})` },
-          { id: 'visited', label: `Completed (${plan.stats.visitedStations})` },
-          { id: 'current', label: 'Current' },
-          { id: 'upcoming', label: 'Upcoming' },
-        ]) {
-          const chip = document.createElement('button');
-          chip.type = 'button';
-          chip.className = `sp-chip${state.filterStatus === opt.id ? ' is-active' : ''}`;
-          chip.textContent = opt.label;
-          chip.addEventListener('click', () => {
-            state.filterStatus = opt.id;
+          const uHead = document.createElement('div');
+          uHead.className = 'sp-v4-card-header';
+          const uLeft = document.createElement('div');
+          uLeft.className = 'sp-v4-card-left';
+
+          const uArrow = document.createElement('button');
+          uArrow.type = 'button';
+          uArrow.className = `sp-v4-chevron${expanded ? ' is-open' : ''}`;
+          uArrow.innerHTML = CHEVRON_SVG;
+          uArrow.addEventListener('click', () => {
+            if (expanded) state.expandedStations.delete('__unmapped__');
+            else state.expandedStations.add('__unmapped__');
             renderMain();
           });
-          filterRow.appendChild(chip);
+          uLeft.appendChild(uArrow);
+
+          const uTitleBtn = document.createElement('button');
+          uTitleBtn.type = 'button';
+          uTitleBtn.className = 'sp-v4-card-title-btn';
+          uTitleBtn.addEventListener('click', () => {
+            if (expanded) state.expandedStations.delete('__unmapped__');
+            else state.expandedStations.add('__unmapped__');
+            renderMain();
+          });
+          const uTitle = document.createElement('span');
+          uTitle.className = 'sp-v4-card-title';
+          uTitle.textContent = 'Unassigned nodes';
+          uTitleBtn.appendChild(uTitle);
+          uLeft.appendChild(uTitleBtn);
+
+          const uCount = document.createElement('span');
+          uCount.className = 'sp-v4-card-count';
+          uCount.textContent = `${plan.unmapped.length} node${plan.unmapped.length === 1 ? '' : 's'}`;
+          uLeft.appendChild(uCount);
+
+          uHead.appendChild(uLeft);
+          uCard.appendChild(uHead);
+
+          if (expanded) {
+            const uBody = document.createElement('div');
+            uBody.className = 'sp-v4-card-body';
+            const uList = document.createElement('div');
+            uList.className = 'sp-v4-node-list';
+            for (const node of plan.unmapped) {
+              uList.appendChild(renderNodeRow(node, plan));
+            }
+            uBody.appendChild(uList);
+            uCard.appendChild(uBody);
+          }
+
+          cards.appendChild(uCard);
         }
-        main.appendChild(filterRow);
 
-        const treeContainer = document.createElement('div');
-        treeContainer.className = 'sp-v1-tree-wrap';
-        main.appendChild(treeContainer);
-
-        treeHandle = ctx.ui.mountTree(
-          treeContainer,
-          {
-            label: `${plan.title} plan stations`,
-            header: 'Station / Proposition',
-            columns: [
-              { key: 'status', header: 'Status', width: 120, align: 'left' },
-              { key: 'actions', header: '', width: 115, align: 'right' },
-            ],
-            rows: buildTreeRows(plan),
-          },
-          { signal },
-        );
+        inner.appendChild(cards);
       }
 
       function render() {
-        renderSidebar();
+        renderSessionList();
         renderMain();
       }
 
@@ -671,7 +707,6 @@ export function activate(ctx) {
       return () => {
         disposed = true;
         unsubNotif();
-        treeHandle?.dispose();
       };
     },
   });
@@ -688,10 +723,10 @@ export function activate(ctx) {
     },
   });
 
-  ctx.placeAction({ id: 'sp-sidebar', actionId: 'open-station-practice', location: 'sidebar' });
-  ctx.placeAction({ id: 'sp-graph', actionId: 'open-station-practice', location: 'graph' });
+  ctx.placeAction({ id: 'sp-v4-sidebar', actionId: 'open-station-practice', location: 'sidebar' });
+  ctx.placeAction({ id: 'sp-v4-graph', actionId: 'open-station-practice', location: 'graph' });
   ctx.placeAction({
-    id: 'sp-teach-topbar',
+    id: 'sp-v4-teach-topbar',
     actionId: 'open-station-practice',
     location: 'top-bar',
     sessions: ['teaching'],

@@ -1,6 +1,7 @@
 'use strict';
 
 const { buildSessionStationMap } = require('./tracer.cjs');
+const { scanPracticeSessions, enrichPlanWithPracticeStats } = require('./practice-stats.cjs');
 const { openStore } = require('./store.cjs');
 
 function pickModelFromCatalog(catalog) {
@@ -33,30 +34,150 @@ function parseJsonObject(text) {
 
 function activate(ctx) {
   const store = openStore(ctx.dataDirectory);
+  const aiInFlight = new Set(); // chatId currently running background AI mapping
 
-  function loadSessionPlan(chatId) {
+  function readPracticeData(allSessions) {
+    const list = allSessions || ctx.learning.listSessions();
+    const existingChatIds = new Set(list.map((s) => s.id));
+    const practiceChats = [];
+    for (const item of list) {
+      if (item.kind !== 'practice') continue;
+      const rec = ctx.learning.getSession(item.id);
+      if (rec) practiceChats.push(rec);
+    }
+    return {
+      practiceData: scanPracticeSessions(practiceChats),
+      existingChatIds,
+    };
+  }
+
+  function loadSessionPlan(chatId, preloaded) {
     if (typeof chatId !== 'string' || !chatId.trim()) {
       throw new Error('chatId is required.');
     }
     const chat = ctx.learning.getSession(chatId);
     if (!chat) throw new Error(`Session not found: ${chatId}`);
-    const graph = ctx.learning.graph();
+    const graph = (preloaded && preloaded.graph) || ctx.learning.graph();
+    const { practiceData, existingChatIds } =
+      preloaded && preloaded.practiceData
+        ? preloaded
+        : readPracticeData();
+
     const saved = store.getSessionState(chatId);
-    const plan = buildSessionStationMap({
+    const traced = buildSessionStationMap({
       chat,
       graph,
       aiMappings: saved.aiMappings,
       manualOverrides: saved.manualOverrides,
     });
+    const enriched = enrichPlanWithPracticeStats(
+      traced,
+      practiceData,
+      saved.stationLaunches,
+      existingChatIds,
+    );
+
+    const settings = store.getSettings();
+    if (settings.autoAiMap) {
+      maybeScheduleBackgroundAiMap(chatId, enriched, saved.aiAttempted);
+    }
+
     return {
-      ...plan,
-      settings: store.getSettings(),
+      ...enriched,
+      aiMappingInProgress: aiInFlight.has(chatId),
+      settings,
     };
+  }
+
+  function maybeScheduleBackgroundAiMap(chatId, plan, aiAttempted) {
+    if (aiInFlight.has(chatId) || ctx.signal.aborted) return;
+    if (!plan || plan.stations.length === 0 || plan.unmapped.length === 0) return;
+
+    const attemptedSet = new Set(aiAttempted || []);
+    const pending = plan.unmapped.filter((n) => !n.hasOverride && !attemptedSet.has(n.id));
+    if (pending.length === 0) return;
+
+    aiInFlight.add(chatId);
+    void runBackgroundAiMap(chatId, plan.stations, pending)
+      .catch(() => {
+        // Silent background fallback (e.g., no model configured yet)
+      })
+      .finally(() => {
+        aiInFlight.delete(chatId);
+      });
+  }
+
+  async function runBackgroundAiMap(chatId, stations, targets) {
+    if (ctx.signal.aborted) return;
+    const catalog = await ctx.inference.catalog();
+    const model = pickModelFromCatalog(catalog);
+    if (!model) return;
+
+    const stationList = stations
+      .map((s) => `- id: "${s.id}" | title: "${s.title}"${s.summary ? ` | summary: ${s.summary}` : ''}`)
+      .join('\n');
+
+    const validStationIds = new Set(stations.map((s) => s.id));
+    const batchSize = 40;
+    const collected = {};
+    const attemptedIds = [];
+
+    for (let offset = 0; offset < targets.length; offset += batchSize) {
+      if (ctx.signal.aborted) return;
+      const batch = targets.slice(offset, offset + batchSize);
+      const nodeList = batch
+        .map((n) => `- id: "${n.id}" | name: "${n.name}" | statement: ${n.statement}`)
+        .join('\n');
+
+      const prompt = [
+        'Map each extracted knowledge graph proposition to the best matching learning plan station ID(s).',
+        'Pick 1 (or at most 2) matching station IDs from the plan list, or [] if none genuinely fit.',
+        'Respond with ONLY a valid JSON object: { "mappings": { "<propositionId>": ["<stationId>"] } }.',
+        '',
+        'PLAN STATIONS:',
+        stationList,
+        '',
+        'PROPOSITIONS:',
+        nodeList,
+      ].join('\n');
+
+      const response = await ctx.inference.complete({
+        model,
+        purpose: 'background',
+        signal: ctx.signal,
+        context: {
+          systemPrompt: 'Return strict JSON only.',
+          messages: [{ role: 'user', content: prompt, timestamp: Date.now() }],
+        },
+        options: { temperature: 0, maxTokens: 2048 },
+      });
+
+      if (response.stopReason === 'error' || response.stopReason === 'aborted') {
+        return;
+      }
+
+      const parsed = parseJsonObject(extractTextFromAssistant(response));
+      const rawMap = parsed && typeof parsed.mappings === 'object' && parsed.mappings !== null ? parsed.mappings : parsed;
+      for (const node of batch) {
+        attemptedIds.push(node.id);
+        const assigned = rawMap[node.id];
+        if (Array.isArray(assigned)) {
+          const clean = assigned.filter((sid) => typeof sid === 'string' && validStationIds.has(sid));
+          if (clean.length > 0) collected[node.id] = clean;
+        }
+      }
+    }
+
+    if (attemptedIds.length > 0) {
+      store.saveAiMappings(chatId, collected, attemptedIds);
+      ctx.events.emit('mappings-updated', { chatId });
+    }
   }
 
   ctx.handle('getSessions', () => {
     const list = ctx.learning.listSessions();
     const graph = ctx.learning.graph();
+    const { practiceData, existingChatIds } = readPracticeData(list);
     const sessions = [];
 
     for (const item of list) {
@@ -66,18 +187,24 @@ function activate(ctx) {
         continue;
       }
       const saved = store.getSessionState(chat.id);
-      const mapped = buildSessionStationMap({
+      const traced = buildSessionStationMap({
         chat,
         graph,
         aiMappings: saved.aiMappings,
         manualOverrides: saved.manualOverrides,
       });
+      const enriched = enrichPlanWithPracticeStats(
+        traced,
+        practiceData,
+        saved.stationLaunches,
+        existingChatIds,
+      );
       sessions.push({
         id: chat.id,
         title: chat.title,
         updatedAt: chat.updatedAt,
         createdAt: chat.createdAt,
-        stats: mapped.stats,
+        stats: enriched.stats,
       });
     }
 
@@ -115,91 +242,13 @@ function activate(ctx) {
     return loadSessionPlan(chatId);
   });
 
-  ctx.handle('classifyUnmapped', async (input) => {
-    const { chatId, includeAll = false } = input || {};
-    if (typeof chatId !== 'string' || !chatId) throw new Error('chatId is required.');
-    const plan = loadSessionPlan(chatId);
-    if (plan.stations.length === 0) throw new Error('This session has no learning plan stations.');
-
-    const targets = includeAll
-      ? [
-          ...plan.unmapped,
-          ...plan.stations.flatMap((s) => s.nodes).filter((n, idx, arr) => arr.findIndex((x) => x.id === n.id) === idx),
-        ].filter((n) => !n.hasOverride)
-      : plan.unmapped.filter((n) => !n.hasOverride);
-
-    if (targets.length === 0) {
-      return { classifiedCount: 0, plan };
+  ctx.handle('recordPracticeLaunch', (input) => {
+    const { chatId, stationId, practiceChatId } = input || {};
+    if (typeof chatId === 'string' && typeof stationId === 'string' && typeof practiceChatId === 'string') {
+      store.recordStationLaunch(chatId, stationId, practiceChatId);
+      ctx.events.emit('data-changed', { sourceEvent: 'practice-launched', chatId });
     }
-
-    const catalog = await ctx.inference.catalog();
-    const model = pickModelFromCatalog(catalog);
-    if (!model) {
-      throw new Error('No model is configured in LearnHarness settings. Configure a model first to run AI station mapping.');
-    }
-
-    const stationList = plan.stations
-      .map((s) => `- id: "${s.id}" | title: "${s.title}"${s.summary ? ` | summary: ${s.summary}` : ''}`)
-      .join('\n');
-
-    const validStationIds = new Set(plan.stations.map((s) => s.id));
-    const batchSize = 40;
-    const collected = {};
-
-    for (let offset = 0; offset < targets.length; offset += batchSize) {
-      if (ctx.signal.aborted) throw new Error('Classification cancelled.');
-      const batch = targets.slice(offset, offset + batchSize);
-      const nodeList = batch
-        .map((n) => `- id: "${n.id}" | name: "${n.name}" | statement: ${n.statement}`)
-        .join('\n');
-
-      const prompt = [
-        'You are mapping extracted knowledge graph propositions to the learning plan stations of a teaching session.',
-        'For each proposition, pick 1 (or at most 2 if truly spanning two stations) matching station IDs from the plan list.',
-        'If a proposition genuinely does not belong to any station, map it to an empty array [].',
-        'Respond with ONLY a valid JSON object of the form: { "mappings": { "<propositionId>": ["<stationId>"] } }.',
-        '',
-        'PLAN STATIONS:',
-        stationList,
-        '',
-        'PROPOSITIONS TO CLASSIFY:',
-        nodeList,
-      ].join('\n');
-
-      const response = await ctx.inference.complete({
-        model,
-        purpose: 'interactive',
-        signal: ctx.signal,
-        context: {
-          systemPrompt: 'Return strict JSON only. No markdown commentary outside the JSON object.',
-          messages: [{ role: 'user', content: prompt, timestamp: Date.now() }],
-        },
-        options: { temperature: 0, maxTokens: 2048 },
-      });
-
-      if (response.stopReason === 'error' || response.stopReason === 'aborted') {
-        throw new Error(response.errorMessage || `Model call ended with ${response.stopReason}.`);
-      }
-
-      const parsed = parseJsonObject(extractTextFromAssistant(response));
-      const rawMap = parsed && typeof parsed.mappings === 'object' && parsed.mappings !== null ? parsed.mappings : parsed;
-      for (const node of batch) {
-        const assigned = rawMap[node.id];
-        if (Array.isArray(assigned)) {
-          const clean = assigned.filter((sid) => typeof sid === 'string' && validStationIds.has(sid));
-          if (clean.length > 0) collected[node.id] = clean;
-        }
-      }
-    }
-
-    if (Object.keys(collected).length > 0) {
-      store.saveAiMappings(chatId, collected);
-    }
-    ctx.events.emit('mappings-updated', { chatId });
-    return {
-      classifiedCount: Object.keys(collected).length,
-      plan: loadSessionPlan(chatId),
-    };
+    return { ok: true };
   });
 
   ctx.handle('getSettings', () => store.getSettings());
