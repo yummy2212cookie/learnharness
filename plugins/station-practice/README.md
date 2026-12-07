@@ -4,6 +4,12 @@ Trace knowledge graph propositions back to the exact station of your teaching se
 
 Works as a **100% pure community plugin** (no core LearnHarness modifications required, compatible with LearnHarness v0.8.0+).
 
+## Demo
+
+[![Station Practice Demo](./assets/preview.png)](https://github.com/yummy2212cookie/learnharness/raw/feat/station-practice/plugins/station-practice/assets/demo.mp4)
+
+[Watch / download full demo video (MP4)](https://github.com/yummy2212cookie/learnharness/raw/feat/station-practice/plugins/station-practice/assets/demo.mp4)
+
 ## Features
 
 - **Retroactive deterministic tracing:** Reads each teaching session's `PlanTree` and transcript (`nodeId`-tagged `quiz` / `explain` / plugin questions) and maps `GraphNode.provenance` (`messageId`) back to the station where each proposition was taught. Works immediately on existing teaching sessions.
