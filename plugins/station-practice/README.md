@@ -14,16 +14,24 @@ Works as a **100% pure community plugin** (no core LearnHarness modifications re
 - **Live plan sync & open-ended goal filtering:** Automatically stays in sync when a tutor splits or adds stations mid-session via `plan_init`, and automatically hides open-ended wrap-up stations (with a one-click **Show** / **Hide** toggle).
 - **Pin & search teaching plans:** Search your teaching plans and pin active exam prep plans to the top of the sidebar.
 
-## Build & Install
+## Quick Install (Prebuilt)
 
-From a LearnHarness checkout:
+A prebuilt `dist/` folder is included directly in this directory — no build step required:
+
+1. Open **Settings -> Community plugins** in LearnHarness (exit Restricted mode if needed) and click the folder icon next to **Installed plugins** to open your `plugins/` directory.
+2. Copy the `station-practice/` folder (containing `dist/manifest.json`, `dist/main.js`, `dist/backend.cjs`, `dist/styles.css`) into `<plugins-directory>/station-practice/`.
+3. Click **Refresh** in **Settings -> Community plugins** and enable **Station Practice**.
+
+## Build from Source
+
+If you want to modify and rebuild the plugin from a LearnHarness checkout:
 
 ```sh
 cd plugins/station-practice
 npm run build
 ```
 
-Then copy `plugins/station-practice/dist/` into `<LearnHarness data>/plugins/station-practice/dist/`, click **Refresh** in **Settings -> Community plugins**, and enable **Station Practice**.
+Then copy `plugins/station-practice/dist/` into `<LearnHarness data>/plugins/station-practice/dist/` and restart LearnHarness.
 
 ## Plugin Settings
 
