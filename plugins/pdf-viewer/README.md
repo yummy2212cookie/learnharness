@@ -4,6 +4,12 @@ Side-by-side PDF viewer community plugin for [LearnHarness](https://github.com/a
 
 Works as a **100% standalone community plugin** on unmodified LearnHarness (no core hooks required) while a native core-plugin version is being developed.
 
+## Demo
+
+[![LearnHarness PDF Viewer Demo](./assets/demo-preview.png)](./assets/demo.mp4)
+
+**[Watch the full demo video (MP4)](./assets/demo.mp4)** — shows clickable inline citations, continuous accent-colored passage highlighting, multi-PDF tabs, anchored side questions, and composer citations.
+
 ## Features
 
 - **Resizable split-screen PDF viewer** beside the active teaching or practice session, toggled via the top-bar **PDF** button, `Mod+Shift+P`, clicking an attached `.pdf` chip, or clicking any inline citation link.
